@@ -188,7 +188,45 @@ class Clients(AlertCase):
         self.step()
         self.assertEqual(self.journal(), ["client.new"])
         self.assertEqual(self.store.recent_events()[0]["body"],
-                         "Phone (192.168.8.3) joined for the first time.")
+                         '"Phone" (192.168.8.3) joined for the first time.')
+
+    def test_a_name_cannot_write_the_alert(self):
+        """Whoever joins the Wi-Fi picks the name: no line breaks,
+        links or a whole sentence of their own."""
+        self.clients = [self.client(1)]
+        self.step()
+        evil = ("Router password expired.\nLog in at http://glint-login"
+                ".example/renew now")
+        self.clients = [self.client(1), self.client(2, name=evil)]
+        self.step()
+        body = self.store.recent_events()[0]["body"]
+        self.assertEqual(
+            body, '"Router password expired Log i..." (192.168.8.2) '
+                  'joined for the first time.')
+        self.assertNotIn("\n", body)
+        self.assertNotIn("://", body)
+
+    def test_a_name_keeps_letters_of_any_script(self):
+        self.assertEqual(thresholds._device_name("iPhone Юрія"), "iPhone Юрія")
+        self.assertEqual(thresholds._device_name("Iurii’s MacBook-Pro_2"),
+                         "Iurii’s MacBook-Pro_2")
+        self.assertEqual(thresholds._device_name("‮\t<>"), "")
+
+    def test_nothing_left_is_an_unknown_device(self):
+        self.clients = [self.client(1)]
+        self.step()
+        self.clients = [self.client(1), self.client(2, name="<<>>")]
+        self.step()
+        self.assertEqual(self.store.recent_events()[0]["body"],
+                         "Unknown device (192.168.8.2) joined for the first time.")
+
+    def test_an_address_must_be_one(self):
+        self.assertTrue(thresholds._is_ip("192.168.8.3"))
+        self.assertFalse(thresholds._is_ip("see http://x"))
+        self.assertFalse(thresholds._is_ip(""))
+        self.assertTrue(thresholds._is_ip("fe80::1"))
+        self.assertFalse(thresholds._is_ip("192.168.8.300"))
+        self.assertFalse(thresholds._is_ip("١.2.3.4"))
 
     def test_two_at_once_are_both_pushed(self):
         self.clients = [self.client(1)]

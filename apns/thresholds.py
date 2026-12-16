@@ -442,11 +442,12 @@ class ThresholdEngine:
                             f"first time.")
             return
         for c in new:
-            name = c["name"] or "Unknown device"
-            where = f" ({c['ip']})" if c["ip"] else ""
+            name = _device_name(c["name"])
+            shown = f'"{name}"' if name else "Unknown device"
+            where = f" ({c['ip']})" if _is_ip(c["ip"]) else ""
             self._fire("client.new", tokens, now,
                        title="New device on the network",
-                       body=f"{name}{where} joined for the first time.")
+                       body=f"{shown}{where} joined for the first time.")
 
     def _evaluate_sms(self, tokens: list[dict], now: int) -> None:
         # On GL.iNet 4.x firmware (Mudi 7, Slate 7) smsd writes
@@ -727,6 +728,36 @@ def _sim_quotas() -> list[tuple[int, int, int]]:
         if slot in limits:
             out.append((slot, used, limits[slot]))
     return sorted(out)
+
+
+DEVICE_NAME_MAX = 32
+
+
+def _device_name(raw: str) -> str:
+    """A device names itself, so whoever joins the Wi-Fi writes this
+    part of an alert. Letters, digits, spaces, '-', '_' and
+    apostrophes only, at most DEVICE_NAME_MAX of them: no line breaks,
+    no addresses or links, nothing long enough to pass for a message
+    of Glint's own. The caller puts it in quotes. "" when nothing is
+    left."""
+    kept = "".join(ch if ch.isalnum() or ch in "-_'’" else " "
+                   for ch in str(raw or ""))
+    name = " ".join(kept.split())
+    if len(name) > DEVICE_NAME_MAX:
+        name = name[:DEVICE_NAME_MAX - 3].rstrip() + "..."
+    return name
+
+
+def _is_ip(raw: str) -> bool:
+    """An IPv4 or IPv6 address and nothing else. Checked by hand:
+    `ipaddress` is not in every firmware's Python."""
+    s = str(raw or "")
+    if not s.isascii() or len(s) > 45:
+        return False
+    parts = s.split(".")
+    if len(parts) == 4:
+        return all(p.isdigit() and int(p) <= 255 for p in parts)
+    return ":" in s and all(c in "0123456789abcdefABCDEF:." for c in s)
 
 
 def _clients_now() -> list[dict]:
