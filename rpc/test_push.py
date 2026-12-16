@@ -10,6 +10,7 @@ from __future__ import annotations
 import time
 from typing import Any
 from glintd.rpc.context import open_store
+from glintd.apns.recipients import cohorts as token_cohorts
 from glintd.apns.relay_client import push as relay_push
 
 
@@ -17,21 +18,14 @@ def handle(args: dict[str, Any]) -> dict[str, Any]:
     title = args.get("title") or "Glint test"
     body  = args.get("body")  or "Push delivered through Nakitel relay."
     store = open_store()
-    cur = store.conn.execute(
-        "SELECT token, platform, bundle_id FROM push_tokens")
-    rows = list(cur)
-    if not rows:
+    cohorts = token_cohorts(store)
+    if not cohorts:
         return {"error": "no push tokens registered yet"}
-
-    cohorts: dict[tuple[str, str], list[str]] = {}
-    for r in rows:
-        plat = r["platform"]; bid = r["bundle_id"]
-        cohorts.setdefault((plat, bid), []).append(r["token"])
 
     results = []
     sent = 0
-    for (plat, bid), toks in cohorts.items():
-        ok = relay_push(
+    for (plat, bid, env), toks in cohorts.items():
+        ok, _dead = relay_push(
             tokens=toks,
             platform=plat,
             bundle_id=bid,
@@ -42,9 +36,10 @@ def handle(args: dict[str, Any]) -> dict[str, Any]:
                     "sound": "default",
                 },
             },
+            environment=env,
         )
         results.append({
-            "platform": plat, "bundle_id": bid,
+            "platform": plat, "bundle_id": bid, "environment": env,
             "token_count": len(toks), "ok": ok,
         })
         if ok:

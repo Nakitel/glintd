@@ -242,7 +242,9 @@ log "installing from $SRC"
 # daemon still running.
 if [ -x "$INIT_SCRIPT" ]; then
     log "stopping previous glintd"
-    "$INIT_SCRIPT" stop || true
+    # Straight through procd: the init script's `stop` also tells every
+    # phone that the router is shutting down.
+    ubus call service delete '{"name":"glintd"}' >>"$LOG" 2>&1 || true
 fi
 
 mkdir -p "$GLINTD_HOME"
@@ -330,13 +332,15 @@ start_service() {
 
 # Best-effort "router going down" push. Fires before procd takes
 # the daemon down via clean shutdown / reboot / "service glintd
-# stop". The push is one-shot, capped at 3 s so it can't stall
+# stop", but not for a restart. The push is one-shot, capped at 3 s so it can't stall
 # the shutdown sequence - on a typical OpenWrt box procd waits
 # ~5 s for STOP=10 services before SIGKILL, so 3 s leaves
 # slack for the actual cleanup. If the network's already dead
 # the curl times out and we exit silently; the next router.booted
 # on come-up serves as the bookend.
 stop_service() {
+    # Back in a moment: nothing to tell.
+    [ "\$action" = restart ] && return 0
     # PYTHONPATH=/etc is REQUIRED here - procd's stop_service hook
     # runs in a clean shell with no inherited env from the running
     # daemon, so without explicit PYTHONPATH the python3 -m import
@@ -376,7 +380,7 @@ cat > /usr/libexec/rpcd/mudi.glintd <<EOF
 #!/bin/sh
 case "\$1" in
     list)
-        echo '{"ping":{},"get_history":{"metric":"str","since":0,"tier":"str"},"list_metrics":{},"get_internet_history":{"since":0,"until":0,"limit":0},"get_snapshot":{"metrics":[]},"register_device_token":{"token":"str","platform":"str","bundle_id":"str","disabled_events":[]},"unregister_device_token":{"token":"str"},"set_push_preferences":{"token":"str","disabled_events":[]},"get_router_credentials":{},"test_push":{"title":"str","body":"str"}}'
+        echo '{"ping":{},"get_history":{"metric":"str","since":0,"tier":"str"},"list_metrics":{},"get_events":{"limit":0},"get_internet_history":{"since":0,"until":0,"limit":0},"get_snapshot":{"metrics":[]},"register_device_token":{"token":"str","platform":"str","bundle_id":"str","disabled_events":[]},"unregister_device_token":{"token":"str"},"set_push_preferences":{"token":"str","disabled_events":[]},"get_router_credentials":{},"test_push":{"title":"str","body":"str"}}'
     ;;
     call)
         read input

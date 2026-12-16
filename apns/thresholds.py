@@ -6,19 +6,28 @@ every tick while bad).
 
 Events:
 
-    wan.lost            - all `interfaces.<wan>.up` series went 0
-    wan.recovered       - same series flipped back to 1 after lost
-    wan.failover_up     - primary uplink upgraded (e.g. ethernet
+    wan.lost            - no default route on the router for two
+                          checks in a row
+    wan.recovered       - a default route is back after wan.lost
+    wan.failover_up     - moved to a better uplink (e.g. ethernet
                           plugged in, was on cellular)
-    wan.failover_down   - primary uplink degraded (e.g. ethernet
+    wan.failover_down   - moved to a lesser uplink (e.g. ethernet
                           unplugged, falling back to cellular)
     battery.low         - `battery.pct` dropped below 20
     battery.critical    - `battery.pct` dropped below 10
     battery.unplugged   - `battery.charging` flipped 1 → 0 with pct < 95
     battery.charging    - flipped 0 → 1
     sim.switched        - active SIM slot changed
-    pings.all_dead      - every `pings.<host>.rtt_ms` had no sample
-                          for the last 3 ticks (host unreachable)
+    sim.data_80 / _100  - a SIM reached 80 / 100 % of the data limit
+                          set in the router's web admin
+    client.new          - a device never seen before joined
+    pings.all_dead      - there is a route, but no pinged host has
+                          answered for 90 s
+    pings.recovered     - a host answers again after pings.all_dead
+
+Every event is also written to the journal (`get_events`), whether
+or not a phone is registered or the push was muted. SMS are not:
+their text belongs in Messages only.
 
 State across ticks is stored in `state` dict (in-memory) so we
 fire on transitions only. Persistence isn't required - restart
@@ -34,28 +43,15 @@ from typing import Any
 from glintd.apns.relay_client import push
 
 
-# WAN-iface priority. Higher number wins. Ethernet beats cellular
-# beats nothing. The threshold engine uses this to call out
-# "uplink upgraded" vs "uplink degraded" when the primary iface
-# changes - same data Mudi's own route_policy uses, just folded
-# into a single ranking we can transition-detect on.
-_WAN_PRIORITY = {
-    "eth0":     30,  # WAN ethernet
-    "eth1":     30,
-    "wlan-sta": 20,  # repeater Wi-Fi
-    "rmnet_data0": 10,  # cellular
-    "rmnet_data1": 10,
+# Uplink ranking by kind. Higher wins; lets the engine tell "uplink
+# upgraded" from "uplink degraded" when the default route moves.
+_UPLINK_RANK = {
+    "ethernet":       30,
+    "Wi-Fi repeater": 20,
+    "Wi-Fi":          20,
+    "tethering":      15,
+    "cellular":       10,
 }
-
-
-def _wan_priority_of(name: str) -> int:
-    if name in _WAN_PRIORITY:
-        return _WAN_PRIORITY[name]
-    if name.startswith("rmnet_"):
-        return 10
-    if name.startswith("eth"):
-        return 30
-    return 5
 
 
 def _wan_label(name: str) -> str:
@@ -71,7 +67,8 @@ def _wan_label(name: str) -> str:
         return "cellular"
     if n.startswith("rndis") or n.startswith("usb") or "tether" in n:
         return "tethering"
-    if "sta" in n and n.startswith(("wlan", "wifi", "ra", "ath")):
+    if n.startswith("apcli") or (
+            "sta" in n and n.startswith(("wlan", "wifi", "ra", "ath", "phy"))):
         return "Wi-Fi repeater"
     if n.startswith("eth") or n in ("wan", "lan"):
         return "ethernet"
@@ -94,15 +91,29 @@ COOLDOWN_S = {
     "battery.unplugged":  600,
     "battery.charging":   600,
     "sim.switched":       60,
+    # Their own state decides when they repeat; see _evaluate_quota
+    # and _evaluate_clients.
+    "sim.data_80":        0,
+    "sim.data_100":       0,
+    "client.new":         0,
     "vpn.up":             60,
     "vpn.down":           60,
     "pings.all_dead":     300,
+    "pings.recovered":    300,
     # SMS arrivals burst (operator promo blasts can land 3 in a
     # row) - keep the cooldown low so each genuine new message
     # fires its own notification, but not so low that a flood
     # blows up the user's tray.
     "sms.received":       2,
 }
+
+
+# How often the SIM counters are compared with their limits.
+QUOTA_EVERY_S = 300
+
+# No answer from any pinged host for this long counts as an outage:
+# three rounds of the pings collector.
+PING_SILENCE_S = 90
 
 
 class ThresholdEngine:
@@ -135,14 +146,25 @@ class ThresholdEngine:
         # than tracking daemon-process lifetime because users sometimes
         # bounce just the daemon without rebooting the box.
         self._prev_router_uptime: float | None = None
+        # When the current outage began, None while all is well.
+        self._route_lost_at: int | None = None
+        self._internet_lost_at: int | None = None
+        # Consecutive checks without a default route.
+        self._routeless = 0
+        # Since when the pings have had a route to answer over. Keeps
+        # samples from before an outage or a restart from reading as
+        # silence.
+        self._online_since: int | None = None
+        self._quota_due = 0
+        # Slots whose counter just fell; see _evaluate_quota.
+        self._quota_fell: set[int] = set()
 
     def evaluate(self, store, caps, tokens: list[dict]) -> None:
         """One pass. `store` is the daemon's Store; `tokens` is the
         list of registered device-token dicts. Returns nothing -
-        side effects only (push + state update)."""
-        if not tokens:
-            return  # no clients listening; cheap no-op
-
+        side effects only (journal, push, state update). Runs with
+        no tokens as well: the journal has to have the events that
+        happened before anyone looked."""
         # Stash for `_fire` - see __init__'s comment.
         self._store = store
         now = int(time.time())
@@ -201,32 +223,7 @@ class ThresholdEngine:
                            body=f"Cellular switched to {friendly}.")
             self.prev_string["__active_sim_slot__"] = slot
 
-        # - wan priority change - pick the highest-priority iface
-        # whose .up flag is 1 right now and remember it. Transitions
-        # fire `wan.failover_up` (better link replaced worse) or
-        # `wan.failover_down` (worse link took over after better
-        # went away). Distinct from wan.lost/recovered which only
-        # fire when *every* uplink is down.
-        wan_metrics = [m for m in latest if m.startswith("interfaces.")
-                       and m.endswith(".up")]
-        ifaces_up = [m.split(".")[1] for m in wan_metrics
-                     if latest[m] > 0.5]
-        primary = (max(ifaces_up, key=_wan_priority_of)
-                   if ifaces_up else None)
-        prev_primary = self.prev_string.get("__wan_primary__")
-        if (prev_primary is not None and primary is not None
-                and prev_primary != primary):
-            new_p = _wan_priority_of(primary)
-            old_p = _wan_priority_of(prev_primary)
-            if new_p > old_p:
-                self._fire("wan.failover_up", tokens, now,
-                           title="WAN upgraded",
-                           body=f"Switched to {_wan_label(primary)} (was {_wan_label(prev_primary)}).")
-            elif new_p < old_p:
-                self._fire("wan.failover_down", tokens, now,
-                           title="WAN failover",
-                           body=f"Fell back to {_wan_label(primary)} (was {_wan_label(prev_primary)}).")
-        self.prev_string["__wan_primary__"] = primary or ""
+        online = self._evaluate_uplink(tokens, now)
 
         # - VPN tunnel up/down - derived from per-peer handshake
         # age. WireGuard considers a peer alive if a handshake
@@ -289,44 +286,11 @@ class ThresholdEngine:
                            body="Router restarted and is back online.")
             self._prev_router_uptime = _cur_uptime
 
-        # - wan link -
-        wan_metrics = [m for m in latest if m.startswith("interfaces.")
-                       and m.endswith(".up")]
-        if wan_metrics:
-            any_up = any(latest[m] > 0.5 for m in wan_metrics)
-            prev_up = self.prev_value.get("__wan_any_up__")
-            if prev_up is not None:
-                if prev_up > 0.5 and not any_up:
-                    self._fire("wan.lost", tokens, now,
-                               title="WAN dropped",
-                               body="No upstream link on the router.")
-                elif prev_up <= 0.5 and any_up:
-                    self._fire("wan.recovered", tokens, now,
-                               title="WAN restored",
-                               body="Router is back online.")
-            self.prev_value["__wan_any_up__"] = 1.0 if any_up else 0.0
-
-        # Pings-all-dead is the only check that needs *absence*
-        # of recent samples, not a value comparison. We look at
-        # the past 90 s - three 30 s tick intervals - and fire
-        # if every ping host has zero samples in that window.
-        ping_metrics = [m for m in self._watched_metrics(caps)
-                        if m.startswith("pings.")]
-        if ping_metrics:
-            cutoff = now - 90
-            alive = False
-            for m in ping_metrics:
-                row = store.conn.execute(
-                    "SELECT 1 FROM samples_hot "
-                    "WHERE metric = ? AND ts >= ? LIMIT 1",
-                    (m, cutoff)).fetchone()
-                if row is not None:
-                    alive = True
-                    break
-            if not alive:
-                self._maybe_fire("pings.all_dead", True, tokens, now,
-                                 title="No internet on the router",
-                                 body="Every pinged host is unreachable.")
+        if online:
+            self._evaluate_pings(store, tokens, now)
+        if caps.has_modem:
+            self._evaluate_quota(store, tokens, now)
+        self._evaluate_clients(store, tokens, now)
 
         # - SMS arrivals - list /etc/spool/sms/{incoming,storage}/
         # each tick, diff against the set we saw last time. New
@@ -336,6 +300,153 @@ class ThresholdEngine:
         # so we don't burn syscalls on every threshold tick.
         if caps.has_modem:
             self._evaluate_sms(tokens, now)
+
+    def _evaluate_uplink(self, tokens: list[dict], now: int) -> bool:
+        """Follow the kernel's default route: which kind of uplink
+        carries it, and whether there is one at all. Link state of
+        the ethernet port alone says neither - unplugging the cable
+        on a router that falls back to its SIM is not an outage.
+        Returns whether the router has an uplink."""
+        dev = _default_route_dev()
+        if dev is None:
+            return self._route_lost_at is None  # could not tell
+        prev = self.prev_string.get("__uplink__")
+        if not dev:
+            self._routeless += 1
+            self._online_since = None
+            # The route is gone for a moment during every failover;
+            # only the second miss in a row is an outage.
+            if (self._routeless == 2 and prev is not None
+                    and self._route_lost_at is None):
+                self._route_lost_at = now
+                # One outage, one pair of events.
+                self._internet_lost_at = None
+                self._fire("wan.lost", tokens, now,
+                           title="WAN dropped",
+                           body="No upstream link on the router.")
+            return False
+        self._routeless = 0
+        if self._online_since is None:
+            self._online_since = now
+        label = _wan_label(dev)
+        self.prev_string["__uplink__"] = label
+        if self._route_lost_at is not None:
+            gone = _duration(now - self._route_lost_at)
+            self._route_lost_at = None
+            self._fire("wan.recovered", tokens, now,
+                       title="WAN restored",
+                       body=f"Back online via {label} after {gone}.")
+        elif prev is not None and prev != label:
+            new_r = _UPLINK_RANK.get(label, 5)
+            old_r = _UPLINK_RANK.get(prev, 5)
+            if new_r > old_r:
+                self._fire("wan.failover_up", tokens, now,
+                           title="WAN upgraded",
+                           body=f"Switched to {label} (was {prev}).")
+            elif new_r < old_r:
+                self._fire("wan.failover_down", tokens, now,
+                           title="WAN failover",
+                           body=f"Fell back to {label} (was {prev}).")
+        return True
+
+    def _evaluate_pings(self, store, tokens: list[dict],
+                        now: int) -> None:
+        """Internet reachability. Checks for the *absence* of recent
+        samples, since a failed ping writes none. Any `pings.*` host
+        counts, so a custom host list works too."""
+        row = store.conn.execute(
+            "SELECT MAX(ts) AS ts FROM samples_hot "
+            "WHERE metric GLOB 'pings.*'").fetchone()
+        last = row["ts"] if row is not None else None
+        if last is None:
+            # Nothing ever answered in the past hour: more likely a
+            # network that drops pings than an outage that began now.
+            return
+        if now - last <= PING_SILENCE_S:
+            if self._internet_lost_at is not None:
+                gone = _duration(now - self._internet_lost_at)
+                self._internet_lost_at = None
+                self._fire("pings.recovered", tokens, now,
+                           title="Internet is back",
+                           body=f"It was unreachable for {gone}.")
+            return
+        if now - (self._online_since or now) <= PING_SILENCE_S:
+            return
+        if self._internet_lost_at is None:
+            self._internet_lost_at = last
+            self._fire("pings.all_dead", tokens, now,
+                       title="No internet on the router",
+                       body="Every pinged host is unreachable.")
+
+    def _evaluate_quota(self, store, tokens: list[dict],
+                        now: int) -> None:
+        """Data used per SIM against the limit set on the router.
+        Fires once per level and billing period. The level reached
+        is kept in the DB - a restart must not repeat an alert that
+        stays true for weeks."""
+        if now < self._quota_due:
+            return
+        self._quota_due = now + QUOTA_EVERY_S
+        for slot, used, limit in _sim_quotas():
+            ratio = used / limit
+            level = 100 if ratio >= 1 else 80 if ratio >= 0.8 else 0
+            key = f"quota_level_{slot}"
+            try:
+                known = int(store.get_meta(key) or 0)
+            except ValueError:
+                known = 0
+            if level < known:
+                # New billing period or a raised limit. Right after a
+                # boot the counter can also read low for a moment, so
+                # believe it only when the next check agrees.
+                if slot in self._quota_fell:
+                    self._quota_fell.discard(slot)
+                    store.set_meta(key, str(level))
+                else:
+                    self._quota_fell.add(slot)
+                continue
+            self._quota_fell.discard(slot)
+            if level == known:
+                continue
+            store.set_meta(key, str(level))
+            amount = (f"{used / 1024**3:.1f} of "
+                      f"{limit / 1024**3:g} GB used.")
+            if level == 100:
+                self._fire("sim.data_100", tokens, now,
+                           title=f"SIM {slot}: data limit reached",
+                           body=amount)
+            else:
+                self._fire("sim.data_80", tokens, now,
+                           title=f"SIM {slot}: 80% of data used",
+                           body=amount)
+
+    def _evaluate_clients(self, store, tokens: list[dict],
+                          now: int) -> None:
+        clients = _clients_now()
+        if not clients:
+            return
+        fresh = set(store.unknown_clients([c["mac"] for c in clients]))
+        if not fresh:
+            return
+        # The first list ever seen is the starting point, not news.
+        seeded = store.get_meta("clients_seeded") == "1"
+        store.remember_clients(sorted(fresh), now)
+        if not seeded:
+            store.set_meta("clients_seeded", "1")
+            return
+        new = [c for c in clients if c["mac"] in fresh and c["online"]]
+        if len(new) > 3:
+            self._fire("client.new", tokens, now,
+                       title="New devices on the network",
+                       body=f"{len(new)} devices joined for the "
+                            f"first time.")
+            return
+        for c in new:
+            name = c["name"] or "Unknown device"
+            where = f" ({c['ip']})" if c["ip"] else ""
+            self._fire("client.new", tokens, now,
+                       title="New device on the network",
+                       body=f"{name}{where} joined for the first time.")
 
     def _evaluate_sms(self, tokens: list[dict], now: int) -> None:
         # On GL.iNet 4.x firmware (Mudi 7, Slate 7) smsd writes
@@ -408,12 +519,6 @@ class ThresholdEngine:
         out: list[str] = []
         if caps.has_battery or caps.has_mcu:
             out += ["battery.pct", "battery.charging"]
-        for port in caps.ethernet_ports:
-            out.append(f"interfaces.{port.name}.up")
-        # Pings track presence, not value - but we still look at
-        # latest hot rows per host. The host list comes from the
-        # collector's effective config (defaults: 1.1.1.1 / 8.8.8.8).
-        out += ["pings.1_1_1_1.rtt_ms", "pings.8_8_8_8.rtt_ms"]
         return out
 
     def _maybe_fire(self, event: str, condition: bool,
@@ -440,6 +545,13 @@ class ThresholdEngine:
         # the trace shows attempts too.
         print(f"[glintd] event {event}: {title} - {body}",
               flush=True)
+        # Before the cooldown: that only limits how often a phone
+        # buzzes. A failed write must not cost the push.
+        if not event.startswith("sms.") and self._store is not None:
+            try:
+                self._store.add_event(event, title, body, now)
+            except Exception as e:
+                print(f"[glintd] journal write failed: {e}", flush=True)
         # No startup-grace gate here. We had one briefly to mask
         # `pings.all_dead` false-positives on the first tick after
         # restart (prev_value is empty, the snapshot's pings rows
@@ -544,6 +656,96 @@ class ThresholdEngine:
             except Exception as e:
                 print(f"[glintd] APNs-feedback prune failed: {e}",
                       flush=True)
+
+
+def _duration(seconds: int) -> str:
+    minutes = max(0, seconds) // 60
+    if minutes < 1:
+        return "less than a minute"
+    if minutes < 60:
+        return f"{minutes} min"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} h {minutes} min" if minutes else f"{hours} h"
+
+
+def _default_route_dev() -> str | None:
+    """Interface behind the default IPv4 route; "" when there is no
+    such route, None when the check itself failed."""
+    try:
+        r = subprocess.run(
+            ["ip", "-4", "route", "show", "default"],
+            capture_output=True, text=True, timeout=2.0)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if "dev" in parts[:-1]:
+            return parts[parts.index("dev") + 1]
+    return ""
+
+
+def _ubus(obj: str, method: str, args: str = "{}") -> dict:
+    try:
+        r = subprocess.run(["ubus", "call", obj, method, args],
+                           capture_output=True, text=True, timeout=3.0)
+        data = json.loads(r.stdout) if r.returncode == 0 else {}
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+TRAFFIC_CONFIG = "/etc/config/traffic.json"
+
+
+def _sim_quotas() -> list[tuple[int, int, int]]:
+    """(slot, used bytes, limit bytes) for each SIM that has a limit
+    switched on. GL.iNet quotes the large numbers as strings."""
+    try:
+        with open(TRAFFIC_CONFIG) as f:
+            rows = json.load(f)["cpu"]["limit"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+    limits: dict[int, int] = {}
+    for row in rows if isinstance(rows, list) else []:
+        try:
+            if row["enable"] is True and int(row["threshold"]) > 0:
+                limits[int(row["slot"])] = int(row["threshold"])
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not limits:
+        return []
+    out = []
+    traffic = _ubus("cellular.collect", "get_traffic",
+                    '{"bus":"cpu"}').get("traffic")
+    for row in traffic if isinstance(traffic, list) else []:
+        try:
+            slot, used = int(row["slot"]), int(row["traffic_total"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if slot in limits:
+            out.append((slot, used, limits[slot]))
+    return sorted(out)
+
+
+def _clients_now() -> list[dict]:
+    """Devices GL.iNet's own client list knows, online or not. Empty
+    on firmware without `gl-clients`."""
+    rows = _ubus("gl-clients", "list").get("clients")
+    if isinstance(rows, dict):
+        rows = list(rows.values())
+    out = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        mac = str(row.get("mac") or "").lower()
+        if mac:
+            out.append({"mac": mac,
+                        "ip": str(row.get("ip") or ""),
+                        "name": str(row.get("name") or "").strip(),
+                        "online": bool(row.get("online"))})
+    return out
 
 
 def _active_sim_now() -> tuple[str, str | None] | None:

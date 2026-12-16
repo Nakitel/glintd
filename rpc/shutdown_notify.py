@@ -19,6 +19,10 @@ from glintd.apns.relay_client import push as relay_push
 def main() -> int:
     try:
         store = open_store()
+        # The same hook runs for a reboot and when only the service is
+        # stopped, so the journal line names both.
+        store.add_event("router.shutting_down", "Going offline",
+                        "The router or its Glint service is stopping.")
         cur = store.conn.execute(
             "SELECT token, platform, bundle_id, "
             "COALESCE(environment, 'production') AS environment, "

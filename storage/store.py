@@ -27,10 +27,16 @@ HOT_RES_S, HOT_KEEP_S   = 15,  60 * 60       # 1 h
 WARM_RES_S, WARM_KEEP_S = 60,  6 * 3600       # 6 h
 COOL_RES_S, COOL_KEEP_S = 300, 24 * 3600      # 24 h
 
+# Rows kept in the event journal and in the list of known devices.
+EVENTS_KEEP = 500
+CLIENTS_KEEP = 1000
+
 
 class Store:
     def __init__(self, path: str, schema_path: str):
         self.path = path
+        # {table: end of the last bucket promoted into it}
+        self._promoted: dict[str, int] = {}
         os.makedirs(os.path.dirname(path), exist_ok=True)
         self.conn = sqlite3.connect(path, isolation_level=None,
                                     check_same_thread=False)
@@ -115,46 +121,16 @@ class Store:
 
     def roll(self) -> None:
         """Promote eligible rows hot→warm and warm→cool, then
-        expire stale rows. Idempotent: running it twice in the
-        same minute produces the same end state because the
-        target tables use INSERT OR REPLACE on (metric, ts)."""
+        expire stale rows. Running it twice in the same minute changes
+        nothing."""
         now = int(time.time())
-        # Promote is decoupled from trim. A poisoned aggregate (a NULL
-        # AVG from a residual NaN row left by an older daemon) used to
-        # throw here and skip trim, so the tiers grew without bound and
-        # the rollup never recovered. Now: (1) `HAVING AVG(...) IS NOT
-        # NULL` drops any group that would violate the NOT NULL target,
-        # (2) promote runs in its own try, and (3) trim ALWAYS runs.
-        # Even if a row somehow still poisons promote, trim keeps the
-        # hot/warm tiers bounded so the bad data ages out within the
-        # retention window instead of wedging forever.
+        # Trimming must not depend on promoting: a row that cannot be
+        # aggregated would otherwise let the tables grow without bound.
         try:
-            # Hot → warm. Aggregate hot rows at least `WARM_RES_S` old
-            # (their warm bucket is closed and can't receive more).
-            warm_cutoff = ((now - WARM_RES_S) // WARM_RES_S) * WARM_RES_S
-            self.conn.execute(f"""
-                INSERT OR REPLACE INTO samples_warm(metric, ts, min_v, avg_v, max_v)
-                SELECT metric,
-                       (ts / {WARM_RES_S}) * {WARM_RES_S} AS bucket_ts,
-                       MIN(value), AVG(value), MAX(value)
-                FROM samples_hot
-                WHERE ts < ?
-                GROUP BY metric, bucket_ts
-                HAVING AVG(value) IS NOT NULL
-            """, (warm_cutoff,))
-
-            # Warm → cool.
-            cool_cutoff = ((now - COOL_RES_S) // COOL_RES_S) * COOL_RES_S
-            self.conn.execute(f"""
-                INSERT OR REPLACE INTO samples_cool(metric, ts, min_v, avg_v, max_v)
-                SELECT metric,
-                       (ts / {COOL_RES_S}) * {COOL_RES_S} AS bucket_ts,
-                       MIN(min_v), AVG(avg_v), MAX(max_v)
-                FROM samples_warm
-                WHERE ts < ?
-                GROUP BY metric, bucket_ts
-                HAVING AVG(avg_v) IS NOT NULL
-            """, (cool_cutoff,))
+            self._promote("samples_hot", "samples_warm", WARM_RES_S,
+                          "MIN(value), AVG(value), MAX(value)", now)
+            self._promote("samples_warm", "samples_cool", COOL_RES_S,
+                          "MIN(min_v), AVG(avg_v), MAX(max_v)", now)
         except Exception as e:
             print(f"[glintd] roll promote failed (trim still runs): {e}",
                   flush=True)
@@ -169,6 +145,32 @@ class Store:
             "DELETE FROM samples_warm WHERE ts < ?", (now - WARM_KEEP_S,))
         self.conn.execute(
             "DELETE FROM samples_cool WHERE ts < ?", (now - COOL_KEEP_S,))
+
+    def _promote(self, source: str, target: str, bucket: int,
+                 columns: str, now: int) -> None:
+        """Aggregate the buckets of `source` that closed since the last
+        time. Never a bucket twice: by the time its rows expire one by
+        one, a second pass would replace the full aggregate with that
+        of the last row left."""
+        end = (now - bucket) // bucket * bucket
+        start = self._promoted.get(target)
+        if start is None or start > end:
+            # First time, or the clock was set back.
+            last = self.conn.execute(
+                f"SELECT MAX(ts) AS ts FROM {target} WHERE ts < ?",
+                (end,)).fetchone()["ts"]
+            start = 0 if last is None else last + bucket
+        if start < end:
+            # HAVING: AVG is NULL if an older daemon stored a NaN.
+            self.conn.execute(f"""
+                INSERT OR REPLACE INTO {target}(metric, ts, min_v, avg_v, max_v)
+                SELECT metric, ts / {bucket} * {bucket} AS bucket_ts, {columns}
+                FROM {source}
+                WHERE ts >= ? AND ts < ?
+                GROUP BY metric, bucket_ts
+                HAVING {columns.split(", ")[1]} IS NOT NULL
+            """, (start, end))
+        self._promoted[target] = end
 
     # ---- reads ----
 
@@ -269,6 +271,64 @@ class Store:
         cur = self.conn.execute(
             "SELECT DISTINCT metric FROM samples_hot ORDER BY metric")
         return [r["metric"] for r in cur]
+
+    def data_version(self) -> int:
+        """Changes when another connection has written something."""
+        return self.conn.execute("PRAGMA data_version").fetchone()[0]
+
+    def save_copy(self, path: str) -> None:
+        """Write a compact, consistent copy of the database to `path`.
+        Copying the file instead would miss what is still in the WAL
+        and could catch a write of another process halfway."""
+        tmp = path + ".tmp"
+        for stale in (tmp, path + "-wal", path + "-shm"):
+            if os.path.exists(stale):
+                os.remove(stale)
+        self.conn.execute("VACUUM INTO ?", (tmp,))
+        # SQLite does not sync the copy. Renaming an unsynced file over
+        # the last good one could leave neither after a power cut.
+        fd = os.open(tmp, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+
+    # ---- event journal ----
+
+    def add_event(self, event: str, title: str, body: str,
+                  ts: Optional[int] = None) -> None:
+        self.conn.execute(
+            "INSERT INTO events(ts, event, title, body) "
+            "VALUES (?, ?, ?, ?)",
+            (int(time.time()) if ts is None else ts, event, title, body))
+        self.conn.execute(
+            "DELETE FROM events WHERE id <= "
+            "(SELECT MAX(id) FROM events) - ?", (EVENTS_KEEP,))
+
+    def recent_events(self, limit: int = 200) -> list[dict]:
+        """Newest first."""
+        cur = self.conn.execute(
+            "SELECT id, ts, event, title, body FROM events "
+            "ORDER BY id DESC LIMIT ?", (limit,))
+        return [dict(r) for r in cur]
+
+    # ---- known devices ----
+
+    def unknown_clients(self, macs: list[str]) -> list[str]:
+        """Those of `macs` that were never seen before, in order."""
+        known = {r["mac"] for r in self.conn.execute(
+            "SELECT mac FROM known_clients")}
+        return [m for m in macs if m not in known]
+
+    def remember_clients(self, macs: list[str], ts: int) -> None:
+        self.conn.executemany(
+            "INSERT OR IGNORE INTO known_clients(mac, first_seen) "
+            "VALUES (?, ?)", [(m, ts) for m in macs])
+        self.conn.execute(
+            "DELETE FROM known_clients WHERE mac NOT IN "
+            "(SELECT mac FROM known_clients "
+            " ORDER BY first_seen DESC LIMIT ?)", (CLIENTS_KEEP,))
 
     def set_meta(self, key: str, value: str) -> None:
         self.conn.execute(

@@ -68,6 +68,24 @@ CREATE TABLE IF NOT EXISTS push_tokens (
     environment TEXT
 );
 
+-- Event journal. Everything the alert rules noticed, pushed or not,
+-- so the app can answer "what happened while I was away". Bounded by
+-- EVENTS_KEEP in store.py. SMS contents are never stored here.
+CREATE TABLE IF NOT EXISTS events (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts      INTEGER NOT NULL,   -- unix seconds
+    event   TEXT    NOT NULL,   -- same ids as the push events
+    title   TEXT    NOT NULL,
+    body    TEXT    NOT NULL
+);
+
+-- Devices already seen on the router's network, so a new one can be
+-- told apart from one that came back.
+CREATE TABLE IF NOT EXISTS known_clients (
+    mac        TEXT PRIMARY KEY,
+    first_seen INTEGER NOT NULL
+);
+
 -- Existing-installs migration: adds the column if the table was
 -- created by an older schema. Older sqlite returns "duplicate
 -- column" if it's already there; we wrap in a no-op pragma so

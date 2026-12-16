@@ -21,6 +21,8 @@ Adaptive cadence (battery-aware):
     Idle (no change)→  skip   (don't push if payload identical to
                                 last successful one - saves Apple's
                                 budget and the router's 4G airtime)
+    Traffic takes   →  within a minute, for the Control Center
+    another way        buttons that show the SIM and the country
 
 The "no change" detection compares a STABLE FINGERPRINT of the
 payload (excluding capturedAt/timestamp). Without that exclusion
@@ -32,7 +34,9 @@ import hashlib
 import json
 import time
 from typing import Any
+from glintd.apns.recipients import cohorts as token_cohorts
 from glintd.apns.relay_client import push as relay_push
+from glintd.apns.thresholds import _clients_now
 
 
 class SnapshotPusher:
@@ -49,6 +53,10 @@ class SnapshotPusher:
     # snapshot looks broken to the user even if the underlying state
     # hasn't moved. After this many seconds we re-push regardless.
     HEARTBEAT_S = 60 * 60
+    # How often to look whether the traffic takes another way, and the
+    # least time between two pushes caused by that.
+    LOOK_EVERY_S = 30
+    MIN_INTERVAL_CHANGE_S = 2 * 60
 
     def __init__(self, live_activity):
         # Borrow the LA's payload builder. We don't want to
@@ -56,6 +64,8 @@ class SnapshotPusher:
         self._la = live_activity
         self.last_push_at: float = 0.0
         self.last_payload_hash: str | None = None
+        self._route: tuple | None = None
+        self._next_look: float = 0.0
 
     def tick(self, store, caps) -> None:
         now = time.time()
@@ -63,11 +73,8 @@ class SnapshotPusher:
         # Widget-snapshot push uses the same `push_tokens` rows as
         # alert pushes (platform="ios" / "macos") - the relay
         # decides push-type from the event string, not the platform.
-        cur = store.conn.execute(
-            "SELECT token, bundle_id, platform FROM push_tokens "
-            "WHERE platform IN ('ios', 'macos')")
-        rows = list(cur)
-        if not rows:
+        cohorts = token_cohorts(store, ("ios", "macos"))
+        if not cohorts:
             return
 
         # Battery-aware cadence. Read straight from the latest hot
@@ -79,6 +86,15 @@ class SnapshotPusher:
         charging = self._is_charging(store)
         min_interval = (self.MIN_INTERVAL_CHARGING_S if charging
                         else self.MIN_INTERVAL_BATTERY_S)
+        if now >= self._next_look:
+            self._next_look = now + self.LOOK_EVERY_S
+            route = self._la.route_key(store)
+            if self._route is None:
+                self._route = route
+            if route != self._route \
+                    and now - self.last_push_at >= self.MIN_INTERVAL_CHANGE_S:
+                self._route = route
+                min_interval = 0
         if now - self.last_push_at < min_interval:
             return
 
@@ -90,16 +106,6 @@ class SnapshotPusher:
         # the widget ignores via Codable's default unknown-key skip.
         state = self._la._content_state(store, caps)
 
-        # `uplinkKind` - the widget reads this to render the SIM /
-        # ethernet / wifi-repeater icon. LA's ContentState carries
-        # the data through `wanKind` only; widgets need the finer
-        # split for the icon picker.
-        state["uplinkKind"] = self._uplink_kind(store, caps, state)
-        # Translate `wanKind` from the LA dict (it's a friendly
-        # English label) to the snapshot's machine-readable shape
-        # (cellular/ethernet/wifi/tethering). Default to whatever
-        # was already there if we can't classify.
-        state["wanKind"] = self._normalize_wan_kind(state)
         # Fields the Swift `WidgetSnapshot` Codable decoder requires
         # but `_content_state` doesn't currently emit. Without these
         # the iOS push handler bails at `JSONDecoder.decode` with
@@ -110,8 +116,13 @@ class SnapshotPusher:
         # absence-side semantics match between local and pushed
         # payloads.
         state.setdefault("tunnelKillswitch", False)
-        state.setdefault("batteryTimeRemaining", None)
+        state.setdefault("batteryTimeRemaining", state.get("batteryLeft"))
         state.setdefault("schema", 1)
+        # Devices online behind the router, for the round Lock Screen
+        # widget. The Live Activity has no use for them, so only this
+        # push asks. Without it each push would blank the count the
+        # app wrote.
+        state.setdefault("clientsCount", _clients_online())
 
         fingerprint = self._fingerprint(state)
         # Heartbeat override: even if the user's parked their router
@@ -125,13 +136,6 @@ class SnapshotPusher:
                 and elapsed < self.HEARTBEAT_S):
             return
 
-        # Cohort + push. Same group-by-bundle pattern threshold uses,
-        # because we send to one (platform, bundle) at a time.
-        cohorts: dict[tuple[str, str], list[str]] = {}
-        for r in rows:
-            key = (r["platform"], r["bundle_id"])
-            cohorts.setdefault(key, []).append(r["token"])
-
         # Anchor BEFORE attempting the push so a flaky relay doesn't
         # turn into a per-tick retry loop. Same rationale as the
         # rate-limit anchor in `LiveActivityUpdater.tick`.
@@ -140,7 +144,7 @@ class SnapshotPusher:
         invalid: list[str] = []
         any_ok = False
         total_tokens = sum(len(v) for v in cohorts.values())
-        for (plat, bid), tokens in cohorts.items():
+        for (plat, bid, env), tokens in cohorts.items():
             ok, dead = relay_push(
                 tokens=tokens,
                 platform=plat,
@@ -161,6 +165,7 @@ class SnapshotPusher:
                     },
                     "glint.snapshot": state,
                 },
+                environment=env,
             )
             invalid.extend(dead)
             any_ok = any_ok or ok
@@ -223,58 +228,9 @@ class SnapshotPusher:
         blob = json.dumps(slim, sort_keys=True, default=str)
         return hashlib.sha256(blob.encode()).hexdigest()
 
-    def _uplink_kind(self, store, caps, state: dict) -> str | None:
-        """Resolve the widget's finer uplink classification -
-        `sim1`/`sim2` when cellular and slot is known, otherwise
-        `cellular`/`ethernet`/`wifi-repeater`/`tethering`. Mirrors
-        the same resolution the Glint app applies on its own
-        snapshot writes, so widget icons render identically
-        whether the snapshot arrived via push or via SSH probe.
-        """
-        wan = (state.get("wanKind") or "").lower()
-        if wan in ("ethernet", "wired", "lan", "wan"):
-            return "ethernet"
-        if wan in ("wifi", "wi-fi", "repeater"):
-            return "wifi-repeater"
-        if wan in ("usb", "tether", "tethering"):
-            return "tethering"
-        # Cellular path - pick the active slot if we can.
-        try:
-            row = store.conn.execute(
-                "SELECT metric, value FROM samples_hot "
-                "WHERE metric IN "
-                "('signal.sim1.rsrp_dbm','signal.sim2.rsrp_dbm') "
-                "AND ts >= ? ORDER BY ts DESC",
-                (int(time.time()) - 120,)).fetchall()
-        except Exception:
-            row = []
-        # We don't truly know "active" from RSRP alone, but since
-        # the LA helper already settles on the higher-RSRP slot for
-        # `signalRSRPdBm`, mirror that choice for the icon.
-        rsrps = {1: None, 2: None}
-        for r in row:
-            slot = 1 if "sim1" in r["metric"] else 2
-            if rsrps[slot] is None:
-                rsrps[slot] = r["value"]
-        candidates = [s for s, v in rsrps.items() if v is not None]
-        if candidates:
-            best = max(candidates, key=lambda s: rsrps[s] or -999)
-            return f"sim{best}"
-        if wan == "cellular":
-            return "cellular"
-        return None
 
-    def _normalize_wan_kind(self, state: dict) -> str:
-        """Map a friendly LA wanKind ("ethernet", "Cellular", "Wi-Fi"
-        etc.) to the lowercase machine token the widget snapshot
-        decoder expects. Falls back to the input lowercased so a
-        new value passes through readably rather than as an empty
-        string."""
-        s = (state.get("wanKind") or "").strip().lower()
-        if not s:
-            return "-"
-        if s in ("ethernet", "wired"):  return "ethernet"
-        if s.startswith("cell"):        return "cellular"
-        if s.startswith("wi"):          return "wifi"
-        if s in ("usb", "tether", "tethering"): return "tethering"
-        return s
+def _clients_online() -> int | None:
+    """Devices online now. None on firmware without GL.iNet's client
+    list, which would otherwise read as nobody being connected."""
+    rows = _clients_now()
+    return sum(1 for c in rows if c["online"]) if rows else None

@@ -89,9 +89,13 @@ def collect(caps) -> dict[str, float]:
             if v is not None:
                 out["battery.voltage_v"] = v / 1_000_000.0
         if "battery.current_a" not in out:
-            v = _read_int(os.path.join(sysfs, "current_now"))  # µA
+            v = _read_int(os.path.join(sysfs, "current_now"))
             if v is not None:
-                out["battery.current_a"] = v / 1_000_000.0
+                # µA by the kernel's convention, but mA from the
+                # cw221X gauge in Mudi 7. A router draws neither
+                # under 20 mA nor over 20 A.
+                out["battery.current_a"] = v / (1000.0 if abs(v) < 20_000
+                                                else 1_000_000.0)
         if "battery.temp_c" not in out:
             v = _read_int(os.path.join(sysfs, "temp"))  # tenths of °C
             if v is not None:

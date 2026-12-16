@@ -49,18 +49,19 @@ don't want to blow up the daemon log with retries.
 from __future__ import annotations
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import secrets
 import socket
 import ssl
 import time
-import urllib.request
-import urllib.error
 from typing import Any, Optional
+from glintd.version import VERSION
 
-RELAY_URL = "https://glint.nakitel.com/apns/v1/push"
-HEARTBEAT_URL = "https://glint.nakitel.com/apns/v1/heartbeat"
+RELAY_HOST = "glint.nakitel.com"
+PUSH_PATH = "/apns/v1/push"
+HEARTBEAT_PATH = "/apns/v1/heartbeat"
 SECRET_PATH = "/etc/glintd/router_secret"
 ROUTER_ID_PATH = "/etc/glintd/router_id"
 # We pin the relay's certificate by SHA-256 SPKI hash. Actual hash
@@ -105,12 +106,7 @@ def push(tokens: list[str], platform: str, bundle_id: str,
     """
     if not tokens:
         return False, []
-    secret = _read_secret()
-    router_id = _read_router_id()
-    if not secret or not router_id:
-        return False, []
-
-    body = json.dumps({
+    raw = _post(PUSH_PATH, {
         "tokens":      tokens,
         "platform":    platform,
         "bundle_id":   bundle_id,
@@ -122,62 +118,8 @@ def push(tokens: list[str], platform: str, bundle_id: str,
         # Same-cohort tokens MUST all share an environment;
         # callers batch by env before calling push().
         "environment": environment,
-    }, separators=(",", ":")).encode()
-
-    nonce = secrets.token_hex(16)
-    ts = str(int(time.time()))
-    sig = hmac.new(
-        secret.encode(),
-        # Sign the canonical concatenation `<ts>.<nonce>.<body>`
-        # - the relay re-derives it identically. Including ts +
-        # nonce in the MAC scope blocks request replay.
-        f"{ts}.{nonce}.".encode() + body,
-        hashlib.sha256,
-    ).hexdigest()
-
-    req = urllib.request.Request(
-        RELAY_URL, data=body, method="POST",
-        headers={
-            "Content-Type": "application/json",
-            # Default Python-urllib UA trips Cloudflare's Browser
-            # Integrity Check (error 1010). A descriptive UA both
-            # bypasses that and gives the relay-side observability
-            # ("which router version made this push").
-            "User-Agent":   "glintd/0.1.0 (+https://glint.nakitel.com)",
-            "X-Router-Id":  router_id,
-            "X-Signature":  sig,
-            "X-Nonce":      nonce,
-            "X-Timestamp":  ts,
-        },
-    )
-    ctx = _ssl_context()
-    # Force a socket-level default timeout for the duration of this
-    # call. urllib's `timeout=` kwarg only applies to the connect
-    # phase reliably; once the TLS handshake is mid-flight or the
-    # server is dribbling response bytes, urllib can sit on `recv`
-    # past the deadline - long enough to stall the entire daemon
-    # tick loop (collectors, heartbeat, RPC reads all wait behind
-    # it) when the relay is unresponsive. setdefaulttimeout caps
-    # EVERY socket op (DNS getaddrinfo, connect, TLS handshake,
-    # recv) at TIMEOUT_S, with a finally-restore so the rest of
-    # the daemon (RPC, sqlite - which doesn't use sockets, but
-    # defensive) sees the original default again.
-    saved_default = socket.getdefaulttimeout()
-    socket.setdefaulttimeout(TIMEOUT_S)
-    try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT_S, context=ctx) as r:
-            if not (200 <= r.status < 300):
-                return False, []
-            # Relay's reply is small (≤ 50 tokens × ~100 B each ≈
-            # 5 KB worst case). Bound the read anyway so a
-            # misbehaving relay can't blow our memory budget.
-            raw = r.read(64 * 1024)
-            return _parse_reply(raw)
-    except (urllib.error.HTTPError, urllib.error.URLError,
-            socket.timeout, ssl.SSLError, OSError):
-        return False, []
-    finally:
-        socket.setdefaulttimeout(saved_default)
+    })
+    return (False, []) if raw is None else _parse_reply(raw)
 
 
 def heartbeat(roster: list[dict]) -> bool:
@@ -195,48 +137,92 @@ def heartbeat(roster: list[dict]) -> bool:
     out a "Router offline" alert WITHOUT being able to reach the
     daemon - the daemon is precisely what's missing in that path.
 
-    Empty `roster` is fine - the relay still updates `last_seen_at`,
-    keeps the previously-cached roster intact, and the daemon's
-    own state transitions (online ↔ offline ↔ shutting) keep working.
+    Send it with an empty `roster` too. The relay still updates
+    `last_seen_at` and replaces its cached roster with the empty one,
+    so a router nobody listens to any more alerts nobody. Skipping
+    the call instead leaves the old roster in place, and the watchdog
+    reports a running router as offline.
 
     Returns True on 2xx, False on any failure. Used only for
     progress logging in the daemon; the side effect (server-side
     state update) is what we actually care about.
     """
+    return _post(HEARTBEAT_PATH, {"tokens": roster}) is not None
+
+
+# The connection kept open between calls. Opening one costs about 5 KB
+# of certificates and 0.4 s, and the heartbeat alone goes out every two
+# minutes, often over mobile data.
+_conn: Optional[http.client.HTTPSConnection] = None
+
+
+def _post(path: str, message: dict[str, Any]) -> Optional[bytes]:
+    """Send a signed message. Returns the reply, or None unless the
+    relay accepted the message."""
+    global _conn
     secret = _read_secret()
-    router_id = _read_router_id()
-    if not secret or not router_id:
-        return False
-    body = json.dumps({"tokens": roster}, separators=(",", ":")).encode()
+    router = router_id()
+    if not secret or not router:
+        return None
+    body = json.dumps(message, separators=(",", ":")).encode()
     nonce = secrets.token_hex(16)
     ts = str(int(time.time()))
-    sig = hmac.new(
-        secret.encode(),
-        f"{ts}.{nonce}.".encode() + body,
-        hashlib.sha256,
-    ).hexdigest()
-    req = urllib.request.Request(
-        HEARTBEAT_URL, data=body, method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "User-Agent":   "glintd/0.1.0 (+https://glint.nakitel.com)",
-            "X-Router-Id":  router_id,
-            "X-Signature":  sig,
-            "X-Nonce":      nonce,
-            "X-Timestamp":  ts,
-        },
-    )
-    ctx = _ssl_context()
-    saved_default = socket.getdefaulttimeout()
-    socket.setdefaulttimeout(TIMEOUT_S)
-    try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT_S, context=ctx) as r:
-            return 200 <= r.status < 300
-    except (urllib.error.HTTPError, urllib.error.URLError,
-            socket.timeout, ssl.SSLError, OSError):
+    headers = {
+        "Content-Type": "application/json",
+        # Cloudflare refuses Python's default one (error 1010).
+        "User-Agent":   f"glintd/{VERSION} (+https://{RELAY_HOST})",
+        "X-Router-Id":  router,
+        # Signs "<ts>.<nonce>.<body>"; the relay derives the same.
+        # With ts and nonce in it a request cannot be replayed.
+        "X-Signature":  hmac.new(secret.encode(),
+                                 f"{ts}.{nonce}.".encode() + body,
+                                 hashlib.sha256).hexdigest(),
+        "X-Nonce":      nonce,
+        "X-Timestamp":  ts,
+    }
+    while True:
+        reused = _conn is not None and _still_routed(_conn)
+        if not reused:
+            _disconnect()
+            # The timeout covers every step: connect, TLS handshake and
+            # each read. The whole daemon waits for this call.
+            _conn = http.client.HTTPSConnection(
+                RELAY_HOST, timeout=TIMEOUT_S, context=_ssl_context())
+        try:
+            _conn.request("POST", path, body, headers)
+            r = _conn.getresponse()
+            # At most 50 tokens x 100 B; bounded all the same.
+            raw = r.read(64 * 1024)
+            if not r.isclosed():
+                _disconnect()       # more than that: nobody will read it
+            return raw if 200 <= r.status < 300 else None
+        except (OSError, http.client.HTTPException):
+            _disconnect()
+            if not reused:
+                return None
+            # The other end may have dropped the idle connection: once
+            # more over a new one. If the message did arrive the first
+            # time, the relay knows its nonce and refuses the copy.
+
+
+def _disconnect() -> None:
+    global _conn
+    if _conn is not None:
+        _conn.close()
+        _conn = None
+
+
+def _still_routed(conn: http.client.HTTPSConnection) -> bool:
+    """False once the router went over to another SIM or uplink. The
+    old connection is dead then, but would only show it by a timeout."""
+    if conn.sock is None:
         return False
-    finally:
-        socket.setdefaulttimeout(saved_default)
+    try:
+        with socket.socket(conn.sock.family, socket.SOCK_DGRAM) as s:
+            s.connect(conn.sock.getpeername())      # sends nothing
+            return s.getsockname()[0] == conn.sock.getsockname()[0]
+    except OSError:
+        return False
 
 
 def _parse_reply(raw: bytes) -> tuple[bool, list[str]]:
@@ -281,7 +267,7 @@ def _read_secret() -> Optional[str]:
         return None
 
 
-def _read_router_id() -> Optional[str]:
+def router_id() -> Optional[str]:
     try:
         with open(ROUTER_ID_PATH) as f:
             return f.read().strip()

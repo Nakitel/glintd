@@ -6,9 +6,7 @@ adjacent samples into a Mbps rate when it rolls hot→warm. The app
 also computes deltas client-side for the live tick, so two
 collectors writing the same data is fine - they're idempotent.
 
-Emits one series per interface that has changing counters. Static
-interfaces (loopback, never-active wan when no cellular up) still
-get sampled - the tier rollup will collapse a flat line to ~0 KB.
+Emits two series per interface that has carried anything since boot.
 
 Capability gating is implicit: every interface listed in
 `caps.ethernet_ports` is sampled, plus every Wi-Fi radio's
@@ -62,6 +60,10 @@ def collect(caps) -> dict[str, float]:
         try:
             rx_bytes = int(cols[0])
             tx_bytes = int(cols[8])
+            # Mudi 7's modem driver alone creates nine interfaces that
+            # stay at zero: a third of the database.
+            if rx_bytes == tx_bytes == 0:
+                continue
             out[f"throughput.{name}.rx_bytes"] = float(rx_bytes)
             out[f"throughput.{name}.tx_bytes"] = float(tx_bytes)
         except (ValueError, IndexError):

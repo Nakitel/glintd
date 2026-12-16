@@ -59,20 +59,26 @@ TOKEN_TTL_S       = 14 * 86400
 TOKEN_PRUNE_EVERY = 3600       # check once an hour - cheap query
 # Heartbeat to the relay's watchdog. 120 s cadence pairs with the
 # relay-side 360 s offline threshold (3 missed beats + grace).
-# Skipped when there are no registered push tokens - if nobody is
-# listening, an offline alert has nothing to fan out to anyway,
-# and we'd just be paying the round-trip for nothing.
+# Sent even with no registered push tokens: the relay keeps the last
+# list it saw, so going quiet after the last token is removed makes it
+# alert that phone about a router that is up. An empty list tells it
+# there is nobody left to alert.
 HEARTBEAT_EVERY = 120
 
 
 class Daemon:
     def __init__(self):
         self.caps: Capabilities = detect()
+        # /tmp is empty after a reboot. If the database is still there,
+        # only the daemon was restarted: it is newer than the snapshot
+        # and holds the phones registered for alerts.
+        rebooted = not os.path.exists(DEFAULT_DB)
         self.store = Store(DEFAULT_DB, SCHEMA_PATH)
         # Restore snapshot first - if we set meta before this, the
         # restore copies the old snapshot's DB on top and the
         # caps row vanishes. Order matters.
-        self._restore_snapshot_if_any()
+        if rebooted:
+            self._restore_snapshot_if_any()
         self.store.set_meta("capabilities", self.caps.to_json())
         # Daemon boot timestamp - read by ping.py to compute
         # uptime (the CLI is a fresh process per call, so it
@@ -82,6 +88,8 @@ class Daemon:
         self.next_due: dict[str, float] = {
             m.NAME: 0.0 for m in self.collectors
         }
+        # {collector: whether its last round had any samples}
+        self.had_samples: dict[str, bool] = {}
         self.next_roll = 0.0
         self.next_snapshot = time.monotonic() + SNAPSHOT_INTERVAL
         # First prune fires immediately (catches accumulated stale
@@ -273,7 +281,7 @@ class Daemon:
                 # anyway via INSERT OR REPLACE.
                 print(f"[glintd] couldn't clear push_tokens: {e}",
                       flush=True)
-        except OSError as e:
+        except (OSError, sqlite3.Error) as e:
             print(f"[glintd] snapshot restore failed: {e}",
                   flush=True)
             # Nuke the partial DB and start fresh - better than
@@ -285,17 +293,11 @@ class Daemon:
             self.store = Store(DEFAULT_DB, SCHEMA_PATH)
 
     def _flush_snapshot(self):
-        """Atomic-ish copy of the live DB to the overlay path.
-        The collectors keep writing during this - sqlite WAL
-        handles the consistency, and an occasional tiny missed
-        sample post-snapshot is acceptable for a 24 h ring."""
+        """Copy the live DB to flash, for the next boot."""
         try:
-            import shutil
             os.makedirs(os.path.dirname(SNAPSHOT_PATH), exist_ok=True)
-            tmp = SNAPSHOT_PATH + ".tmp"
-            shutil.copyfile(DEFAULT_DB, tmp)
-            os.replace(tmp, SNAPSHOT_PATH)
-        except OSError as e:
+            self.store.save_copy(SNAPSHOT_PATH)
+        except (OSError, sqlite3.Error) as e:
             print(f"[glintd] snapshot flush failed: {e}", flush=True)
 
     def _tick(self) -> None:
@@ -309,9 +311,7 @@ class Daemon:
                 continue
             self.next_due[mod.NAME] = now_mono + mod.INTERVAL_SEC
             try:
-                t0 = time.monotonic()
                 samples = mod.collect(self.caps)
-                dt = time.monotonic() - t0
                 if samples:
                     self.store.write_hot(samples)
                     # Read-back verification: the writer connection
@@ -334,23 +334,13 @@ class Daemon:
                         except Exception as e:
                             print(f"[glintd] replay after reopen "
                                   f"failed: {e}", flush=True)
-                # Per-tick visibility into what each collector is
-                # producing. Throughput especially: we lost 3+ minutes
-                # of `rmnet_data*` samples once and it was invisible
-                # without per-tick counts. Cheap to log; one line per
-                # collector per cadence interval.
-                if mod.NAME == "throughput":
-                    rmnet_keys = [k for k in samples
-                                  if "rmnet" in k and k.endswith(".rx_bytes")]
-                    print(f"[glintd] tick {mod.NAME}: "
-                          f"{len(samples)} keys, "
-                          f"rmnet={len(rmnet_keys)}, "
-                          f"{dt*1000:.0f}ms",
-                          flush=True)
-                else:
-                    print(f"[glintd] tick {mod.NAME}: "
-                          f"{len(samples)} keys, {dt*1000:.0f}ms",
-                          flush=True)
+                # Only changes are logged. A line for every round made
+                # up two thirds of the router's log, which keeps just
+                # the last few hundred lines of all its services.
+                if self.had_samples.get(mod.NAME) != bool(samples):
+                    self.had_samples[mod.NAME] = bool(samples)
+                    print(f"[glintd] {mod.NAME}: "
+                          f"{len(samples) or 'no'} samples", flush=True)
             except Exception as e:
                 # Single bad probe shouldn't take down the daemon.
                 print(f"[glintd] {mod.NAME} collect failed: {e}",
@@ -388,33 +378,23 @@ class Daemon:
         # Threshold engine - runs every 30 s (slower than the 15 s
         # collectors so we don't burn requests on micro-fluctuation
         # but fast enough that wan.lost lands within ~30 s of the
-        # actual outage). No-op when push_tokens table is empty.
+        # actual outage). Runs without registered phones too: it
+        # also keeps the event journal.
         if now_mono >= self.next_thresholds:
             self.next_thresholds = now_mono + 30
             try:
-                tokens = self._registered_tokens()
-                if tokens:
-                    self.thresholds.evaluate(self.store, self.caps, tokens)
+                self.thresholds.evaluate(
+                    self.store, self.caps, self._registered_tokens())
             except Exception as e:
                 print(f"[glintd] thresholds failed: {e}", flush=True)
-        # Heartbeat to the relay watchdog. Skipped on empty roster
-        # (nobody to fan an offline alert out to). Bundles the full
-        # token meta so the relay can fan out without contacting us
-        # if it later trips - and includes per-token muted CSV so
-        # the relay can honour disabled_events from the app side.
+        # Heartbeat to the relay watchdog. Bundles the full token
+        # meta so the relay can fan out without contacting us if it
+        # later trips - and includes per-token muted CSV so the
+        # relay can honour disabled_events from the app side.
         if now_mono >= self.next_heartbeat_tick:
             self.next_heartbeat_tick = now_mono + HEARTBEAT_EVERY
             try:
-                roster = self._heartbeat_roster()
-                if roster:
-                    ok = relay_heartbeat(roster)
-                    if not ok:
-                        # Single-line log; the relay is allowed to
-                        # be unreachable (CT down, Cloudflare blip,
-                        # router on a metered link) and we should
-                        # not spam the journal on extended outages.
-                        print("[glintd] heartbeat: relay unreachable",
-                              flush=True)
+                self._send_heartbeat()
             except Exception as e:
                 print(f"[glintd] heartbeat failed: {e}", flush=True)
         # Live Activity content-state updater. Self-rate-limits
@@ -468,6 +448,14 @@ class Daemon:
                 "disabled_events": disabled,
             })
         return out
+
+    def _send_heartbeat(self) -> None:
+        if not relay_heartbeat(self._heartbeat_roster()):
+            # Single-line log; the relay is allowed to be
+            # unreachable (CT down, Cloudflare blip, router on a
+            # metered link) and we should not spam the journal on
+            # extended outages.
+            print("[glintd] heartbeat: relay unreachable", flush=True)
 
     def _heartbeat_roster(self) -> list[dict]:
         """Roster blob sent with each heartbeat. The relay caches

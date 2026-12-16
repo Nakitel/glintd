@@ -106,6 +106,8 @@ def _run_stream(args: dict) -> None:
     _reap_stale_streams()
     store = open_store()
     last_signature: tuple = ()
+    last_version = None
+    rows: dict = {}
     last_emit = 0.0
     metrics_filter: set | None = None
     if isinstance(args.get("metrics"), list):
@@ -114,9 +116,15 @@ def _run_stream(args: dict) -> None:
     try:
         while True:
             now = time.time()
-            rows = store.latest_per_metric()
-            if metrics_filter is not None:
-                rows = {k: v for k, v in rows.items() if k in metrics_filter}
+            # Going through the samples every second is most of what
+            # this process does; they change a few times a minute.
+            version = store.data_version()
+            if version != last_version:
+                last_version = version
+                rows = store.latest_per_metric()
+                if metrics_filter is not None:
+                    rows = {k: v for k, v in rows.items()
+                            if k in metrics_filter}
             signature = tuple(sorted((m, ts) for m, (ts, _v) in rows.items()))
 
             if signature != last_signature:

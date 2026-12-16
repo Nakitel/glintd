@@ -17,7 +17,7 @@ integers; don't introduce build suffixes (`0.2.0+abc`) or
 pre-releases (`0.2.0-rc1`) without updating the comparator on
 the app side.
 """
-VERSION = "1.0.5"
+VERSION = "1.1.3"
 
 # Protocol features this daemon implements. Returned in the
 # ping reply under "features" so the app can branch on what is
@@ -44,4 +44,6 @@ FEATURES = {
     "history_internet":     True,   # get_internet_history    (0.6.0)
     "ping_loss":            True,   # daemon-side packet loss (0.6.0)
     "throughput_saturation": True,  # client-side overlay hint    (0.6.0)
+    "event_journal":        True,   # get_events              (1.1.0)
+    "history_batch":        True,   # get_histories           (1.1.0)
 }

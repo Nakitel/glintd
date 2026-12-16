@@ -122,6 +122,8 @@ daemon promises to honour. The Swift side mirrors this in
 | `snapshot_stream` | 0.6.0 | `stream_snapshots` CLI - newline-delimited JSON push over SSH. | **stable** |
 | `history_internet` | 0.6.0 | `get_internet_history` returns iface kind + latency timeline. | **stable** |
 | `ping_loss` | 0.9.0 (planned) | Daemon-side packet-loss collector; loss field added to ping samples. | reserved |
+| `event_journal` | 1.1.0 | `get_events` returns the last alerts the daemon raised, newest first. | **stable** |
+| `history_batch` | 1.1.0 | `get_histories` returns several series in one reply. | **stable** |
 | `throughput_saturation` | 0.6.0 | Client-side saturation banner using daemon's RX/TX + ping data. Daemon flag is informational. | **stable** |
 
 "Reserved" keys may exist in the `features` map but always return
@@ -168,6 +170,54 @@ the daemon-side loop within one tick (1 s).
 Gated by the `snapshot_stream` feature flag. Older daemons that
 don't ship `stream_snapshots` reject the exec with "method not
 found"; the app falls back to `get_snapshot` polling.
+
+## `get_histories`
+
+Several time series in one round trip, instead of one
+`get_history` per metric:
+
+```json
+{"metrics": ["battery.pct", "pings.*"], "since": 1730000000, "tier": "auto"}
+```
+
+```json
+{"series": {"battery.pct": [[1730000000, 92], [1730000015, 92]], ...}}
+```
+
+- A name that ends in `*` stands for every metric with that
+  beginning. Names without data are left out of the reply.
+- `tier` is `auto` (default), `hot`, `warm` or `cool`, as in
+  `get_history`. A point of the warm and cool tiers is the average
+  over its bucket.
+- Oldest first, at most 2000 points per series.
+- `{"error": ...}` when `metrics` is missing or empty.
+
+Gated by `history_batch`. Call it through `glintd-rpc.sh`: after a
+self-update the daemon has the method before rpcd has re-read its
+method list.
+
+## Live Activity content state
+
+| Field | Meaning |
+|---|---|
+| `firstPingMs` | Middle one of the ping hosts' times, measured from the router itself. That traffic does not follow the rules for its clients, so this is always the direct way. |
+| `tunnelPingMs` | The same through the tunnel in `exitTunnel`, since 1.1.1. `null` when the internet does not go through one or no host answered. |
+
+## `widget.snapshot` push
+
+Silent push with the state under `glint.snapshot`. Sent every 5 min
+on charge and 15 min on battery when something changed, and earlier
+(the route is looked at every 30 s, pushes at least 120 s apart) when
+the uplink, the SIM or the way out changes. Besides what the Live
+Activity shows it carries, since 1.1.0:
+
+| Field | Meaning |
+|---|---|
+| `routerId` | Which router this is about. |
+| `wanKind`, `uplinkKind` | `cellular` / `ethernet` / `wifi` / `tethering`; `sim1`, `sim2`, `wifi-repeater`, ... |
+| `activeSim` | The connected SIM slot, else the one the modem is set to. |
+| `exitTunnel` | Interface of the tunnel the internet goes through, `null` for none. |
+| `upTunnels` | Interfaces of every tunnel that is up. |
 
 ## Existing methods (pre-0.6.0, still supported)
 

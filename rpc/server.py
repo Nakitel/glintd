@@ -14,27 +14,29 @@ unchanged: `ubus call mudi.glintd ping` lands here, the script
 prints JSON, ubus relays it back. No new ports, no new auth.
 """
 from __future__ import annotations
-import json
-import sys
-import threading
-from typing import Any
+import importlib
+from typing import TYPE_CHECKING, Any
 
-from glintd.storage.store import Store
-from glintd.capabilities import Capabilities
-from glintd.rpc import credentials, history, ping, test_push, tokens
+if TYPE_CHECKING:
+    from glintd.storage.store import Store
+    from glintd.capabilities import Capabilities
 
-# Single dispatch table. Adding a new method = adding a row.
+# Single dispatch table. Adding a new method = adding a row. By name:
+# each call is a new process, and loading all the modules (HTTP and TLS
+# among them) took longer than the answer itself.
 HANDLERS = {
-    "ping":                   ping.handle,
-    "get_history":            history.handle,
-    "list_metrics":           history.list_metrics_handle,
-    "get_internet_history":   history.internet_history_handle,
-    "get_snapshot":           history.snapshot_handle,
-    "register_device_token":  tokens.register_handle,
-    "unregister_device_token": tokens.unregister_handle,
-    "set_push_preferences":   tokens.set_preferences_handle,
-    "get_router_credentials": credentials.handle,
-    "test_push":              test_push.handle,
+    "ping":                   "ping.handle",
+    "get_history":            "history.handle",
+    "list_metrics":           "history.list_metrics_handle",
+    "get_histories":          "history.many_handle",
+    "get_internet_history":   "history.internet_history_handle",
+    "get_snapshot":           "history.snapshot_handle",
+    "get_events":             "events.handle",
+    "register_device_token":  "tokens.register_handle",
+    "unregister_device_token": "tokens.unregister_handle",
+    "set_push_preferences":   "tokens.set_preferences_handle",
+    "get_router_credentials": "credentials.handle",
+    "test_push":              "test_push.handle",
 }
 
 
@@ -48,7 +50,6 @@ class RpcServer:
     def __init__(self, store: Store, caps: Capabilities):
         self.store = store
         self.caps = caps
-        self._thread: threading.Thread | None = None
         # Shared state for the CLI dispatcher to pick up. The CLI
         # process is *separate* from the daemon - it inherits no
         # memory. Instead it opens a read-only sqlite handle and
@@ -71,10 +72,13 @@ def dispatch(method: str, args: dict[str, Any]) -> dict[str, Any]:
     surfaced as `{ "error": "<message>" }` rather than raised -
     ubus then passes that back to the app, which renders it
     inline instead of crashing."""
-    handler = HANDLERS.get(method)
-    if handler is None:
+    name = HANDLERS.get(method)
+    if name is None:
         return {"error": f"unknown method: {method}"}
     try:
+        module, _, function = name.partition(".")
+        handler = getattr(
+            importlib.import_module(f"glintd.rpc.{module}"), function)
         return handler(args)
     except Exception as e:
         return {"error": f"{type(e).__name__}: {e}"}

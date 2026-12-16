@@ -28,7 +28,12 @@ import json
 import os
 import subprocess
 import time
-from glintd.apns.relay_client import push as relay_push
+from glintd.apns.recipients import cohorts as token_cohorts
+from glintd.apns.relay_client import push as relay_push, router_id
+from glintd.apns.thresholds import _wan_label
+from glintd.collectors import pings
+from glintd.collectors.internet import _default_route_dev
+from glintd.collectors.signal import cells, selected_slot
 
 
 class LiveActivityUpdater:
@@ -43,36 +48,31 @@ class LiveActivityUpdater:
         # router fans out to one user's devices, all at once.
         self.last_push_at: float = 0.0
         self.min_interval_s: float = 60.0
+        # {(tunnel, server): (asked at, answer)}
+        self._public_ip: dict = {}
 
     def tick(self, store, caps) -> None:
         now = time.time()
         if now - self.last_push_at < self.min_interval_s:
             return
-        # Pull the LA-platform tokens grouped by bundle_id; the
-        # relay takes a list of tokens per call.
-        cur = store.conn.execute(
-            "SELECT token, bundle_id FROM push_tokens "
-            "WHERE platform = ?",
-            ("ios.liveactivity",))
-        rows = list(cur)
-        if not rows:
+        cohorts = token_cohorts(store, ("ios.liveactivity",))
+        if not cohorts:
             return
 
-        cohorts: dict[str, list[str]] = {}
-        for r in rows:
-            cohorts.setdefault(r["bundle_id"], []).append(r["token"])
-
         content_state = self._content_state(store, caps)
+        # What the devices behind the router get while their internet
+        # goes through a tunnel; `firstPingMs` is the direct way.
+        via = content_state.get("exitTunnel")
+        content_state["tunnelPingMs"] = pings.through(via) if via else None
         payload = {
             "aps": {
                 "timestamp": int(now),
                 "event": "update",
                 "content-state": content_state,
-                # 15 min window - matches the iOS controller's
-                # local Activity.update staleDate so users get
-                # consistent "stale" treatment between the
-                # local fast-path and the APNs slow-path.
-                "stale-date": int(now + 15 * 60),
+                # A router without internet cannot say so: its next
+                # update simply does not come. Five missed ones and
+                # the phone stops showing the last numbers as current.
+                "stale-date": int(now + 5 * 60),
             },
         }
         # Advance the rate-limit anchor BEFORE the push attempt
@@ -87,13 +87,14 @@ class LiveActivityUpdater:
         # degraded behaviour.
         self.last_push_at = now
         invalid: list[str] = []
-        for bid, tokens in cohorts.items():
+        for (plat, bid, env), tokens in cohorts.items():
             _ok, dead = relay_push(
                 tokens=tokens,
-                platform="ios.liveactivity",
+                platform=plat,
                 bundle_id=bid,
                 event="la.update",
                 payload=payload,
+                environment=env,
             )
             invalid.extend(dead)
         if invalid:
@@ -133,33 +134,47 @@ class LiveActivityUpdater:
         """
         latest = self._latest_values(store, [
             "battery.pct", "battery.charging",
-            "signal.sim1.rsrp_dbm", "signal.sim2.rsrp_dbm",
         ])
-        # Status: unreachable if every ping host is dead in the
-        # last 120 s window. The iOS UI uses the same heuristic.
-        ping_alive = self._any_ping_alive(store)
-        first_ping_ms = self._first_ping_ms(store)
-        status = "healthy" if ping_alive else "unreachable"
+        # This runs on the router, so the router is there. Without
+        # replies it is the internet that is missing.
+        status = "healthy" if self._any_ping_alive(store) else "degraded"
+        ping_ms = self._ping_ms(store)
 
-        # Pick the higher-RSRP SIM as the active one. Apple's
-        # widget renders one signal value, not per-slot.
-        rsrps = [latest.get(f"signal.sim{i}.rsrp_dbm") for i in (1, 2)]
-        rsrps = [v for v in rsrps if v is not None]
-        rsrp = max(rsrps) if rsrps else None
+        dev = _default_route_dev()
+        uplink = _wan_label(dev) if dev else None
+        # The SIM in use: the connected one, else the one it is set to.
+        slots = cells() if caps.has_modem else {}
+        sim = next((n for n, c in slots.items() if c["online"]), None)
+        if sim is None and slots:
+            sim = selected_slot()
+        cell = slots.get(sim, {}) if uplink == "cellular" else {}
+        # What the app calls the link, and the widgets' two names for it.
+        link, wan_kind, uplink_kind = {
+            "cellular": (cell.get("tech") or "mobile data", "cellular",
+                         f"sim{sim}" if sim else "cellular"),
+            "ethernet": ("Ethernet", "ethernet", "ethernet"),
+            "Wi-Fi repeater": ("Wi-Fi", "wifi", "wifi-repeater"),
+            "Wi-Fi": ("Wi-Fi", "wifi", "wifi-repeater"),
+            "tethering": ("tethering", "tethering", "tethering"),
+        }.get(uplink, (None, "-", None))
 
         # Throughput - daemon stores cumulative byte counters;
-        # we synthesise a Mbps from the last two samples on
-        # whatever interface looks like the WAN egress (eth0 on
-        # Mudi, wwan*/4g* on cellular-only boxes).
-        wan_iface = self._guess_wan_iface(caps)
+        # we synthesise a Mbps from the last two samples on the
+        # interface the internet goes through.
+        wan_iface = dev or self._guess_wan_iface(caps)
         rx_mbps = self._mbps_delta(store, wan_iface, "rx_bytes")
         tx_mbps = self._mbps_delta(store, wan_iface, "tx_bytes")
 
-        carrier, band = self._cellular_live()
-        public_ip, ip_geo = self._public_ip_live()
-        active_tunnels = self._active_tunnels_live()
-        active_tunnel = active_tunnels[0] if active_tunnels else None
-        on_battery_for = self._on_battery_for_live(store)
+        tunnels = self._tunnels_up()
+        names, via = self._tunnel_routes(tunnels, dev)
+        public_ip, ip_geo, country = self._public_address(
+            via, tunnels.get(via or ""))
+        active_tunnels = [names.get(t, t) for t in tunnels]
+        active_tunnel = (names.get(via, via) if via
+                         else active_tunnels[0] if active_tunnels else None)
+
+        charging = (latest.get("battery.charging") or 0) > 0.5
+        pct = latest.get("battery.pct")
 
         # Unread SMS - files in `incoming/` are messages the
         # GL.iNet web UI hasn't moved into `storage/` yet (the
@@ -175,20 +190,37 @@ class LiveActivityUpdater:
             "status":          status,
             "routerModel":     self._friendly_model(caps.model),
             "capturedAt":      int(time.time()),
-            "firstPingMs":     first_ping_ms,
-            "signalRSRPdBm":   int(rsrp) if rsrp is not None else None,
-            "carrier":         carrier,
-            "band":            band,
+            "firstPingMs":     ping_ms,
+            "signalRSRPdBm":   int(cell["rsrp"])
+                if cell.get("rsrp") is not None else None,
+            "carrier":         cell.get("carrier"),
+            "band":            cell.get("band"),
+            "link":            link,
+            "wanKind":         wan_kind,
+            "uplinkKind":      uplink_kind,
+            "activeSim":       sim,
             "publicIP":        public_ip,
             "ipGeo":           ip_geo,
+            "country":         country,
+            # The tunnel the internet goes through. Without one, the
+            # first that is up: apps before 1.2.6 know only this
+            # field, newer ones read `throughVPN` first.
             "activeTunnel":    active_tunnel,
             "activeTunnels":   active_tunnels,
-            "batteryPercent":  int(latest["battery.pct"])
-                if latest.get("battery.pct") is not None else None,
-            "batteryCharging": (latest.get("battery.charging") or 0) > 0.5,
+            "throughVPN":      via is not None,
+            "tunnelsUp":       len(tunnels),
+            # By interface, for the buttons in Control Center.
+            "exitTunnel":      via,
+            "upTunnels":       list(tunnels),
+            "routerId":        router_id(),
+            "batteryPercent":  int(pct) if pct is not None else None,
+            "batteryCharging": charging,
+            "batteryLeft":     None if charging or pct is None
+                else self._battery_left(store, caps, pct),
             "rxMbps":          rx_mbps,
             "txMbps":          tx_mbps,
-            "onBatteryFor":    on_battery_for,
+            "onBatteryFor":    None if charging
+                else self._on_battery_for(store),
             "unreadSmsCount":  unread if unread > 0 else None,
         }
 
@@ -221,14 +253,14 @@ class LiveActivityUpdater:
             (cutoff,)).fetchone()
         return row is not None
 
-    def _first_ping_ms(self, store) -> int | None:
-        cutoff = int(time.time()) - 90
-        row = store.conn.execute(
-            "SELECT value FROM samples_hot "
+    def _ping_ms(self, store) -> int | None:
+        """The middle one of the hosts' last replies, as in the app."""
+        rows = store.conn.execute(
+            "SELECT value, MAX(ts) FROM samples_hot "
             "WHERE metric LIKE 'pings.%.rtt_ms' AND ts >= ? "
-            "ORDER BY ts DESC LIMIT 1",
-            (cutoff,)).fetchone()
-        return int(row["value"]) if row else None
+            "GROUP BY metric ORDER BY value",
+            (int(time.time()) - 90,)).fetchall()
+        return max(1, int(rows[len(rows) // 2]["value"])) if rows else None
 
     def _mbps_delta(self, store, iface: str | None, suffix: str) -> float | None:
         """Pull last two cumulative byte samples for one iface,
@@ -250,30 +282,38 @@ class LiveActivityUpdater:
         # bytes/sec → Mbps: × 8 / 1e6
         return round(delta_bytes / dt * 8 / 1_000_000, 2)
 
-    def _on_battery_for_live(self, store) -> str | None:
-        """Walk hot-tier `battery.charging` samples backwards;
-        find the most recent 1→0 transition. Format the elapsed
-        seconds as `Xh Ym` / `Mm` / `Ss`. Returns None if the
-        router is currently charging or we don't have enough
-        history to know."""
-        rows = store.conn.execute(
-            "SELECT ts, value FROM samples_hot "
-            "WHERE metric = 'battery.charging' "
-            "ORDER BY ts DESC LIMIT 60",
-            ).fetchall()
-        if not rows or rows[0]["value"] > 0.5:
+    def _on_battery_for(self, store) -> str | None:
+        """Time since the charger was last seen, "1h 16m" or "12m".
+        None when that is further back than the samples reach."""
+        row = store.conn.execute(
+            "SELECT MAX(ts) AS ts FROM ("
+            "SELECT ts FROM samples_hot "
+            " WHERE metric = 'battery.charging' AND value > 0.5 "
+            "UNION ALL SELECT ts FROM samples_warm "
+            " WHERE metric = 'battery.charging' AND max_v > 0.5 "
+            "UNION ALL SELECT ts FROM samples_cool "
+            " WHERE metric = 'battery.charging' AND max_v > 0.5)"
+            ).fetchone()
+        if row["ts"] is None:
             return None
-        unplugged_at = rows[0]["ts"]
-        for r in rows:
-            if r["value"] > 0.5:
-                break
-            unplugged_at = r["ts"]
-        elapsed = max(0, int(time.time()) - unplugged_at)
-        if elapsed < 60:
-            return f"{elapsed}s"
-        if elapsed < 3600:
-            return f"{elapsed // 60}m"
-        return f"{elapsed // 3600}h {(elapsed % 3600) // 60}m"
+        return self._duration(int(time.time()) - row["ts"])
+
+    def _battery_left(self, store, caps, pct: float) -> str | None:
+        """Time until empty at the draw of the last minutes. Only for
+        the model whose battery capacity is known."""
+        if self._friendly_model(caps.model) != "Mudi 7":
+            return None
+        draw = sorted(abs(r["value"]) * 1000 for r in store.conn.execute(
+            "SELECT value FROM samples_hot "
+            "WHERE metric = 'battery.current_a' AND ts >= ?",
+            (int(time.time()) - 300,)))
+        ma = draw[len(draw) // 2] if draw else 0
+        return self._duration(5380 * pct / 100 / ma * 3600) if ma >= 30 else None
+
+    @staticmethod
+    def _duration(seconds: float) -> str:
+        m = max(0, int(seconds)) // 60
+        return f"{m // 60}h {m % 60}m" if m >= 60 else f"{m}m"
 
     # ---- Live (subprocess) readers ----
 
@@ -292,170 +332,112 @@ class LiveActivityUpdater:
             return caps.ethernet_ports[0].name
         return None
 
-    def _cellular_live(self) -> tuple[str | None, str | None]:
-        """Carrier name + LTE band for the active SIM slot. Two
-        ubus calls because GL.iNet split them: `cellular.network
-        info` has the cell radio metrics (band, RSRP …) keyed by
-        slot; `cellular.sim status` has the carrier name keyed
-        by slot. We pick the slot whose network entry has an
-        `ipv4.ip` (the live data path) and match its carrier
-        name from sim-status."""
+    # Public addresses rarely change and ipinfo.io allows about 1000
+    # requests a day per address, so an answer is kept for 5 min.
+    _PUBLIC_IP_TTL_S = 300
+    _PUBLIC_IP_RETRY_S = 60
+
+    def _public_address(self, tunnel: str | None, peer: str | None
+                        ) -> tuple[str | None, str | None, str | None]:
+        """(address, "City, Region, UA · Carrier", "UA") of the direct
+        exit, or of `tunnel`'s. `peer` is the server it is connected
+        to: another one can be in another country."""
+        key, now = (tunnel, peer), time.time()
+        asked_at, answer = self._public_ip.get(key, (0.0, None))
+        if now - asked_at < (self._PUBLIC_IP_TTL_S if answer
+                             else self._PUBLIC_IP_RETRY_S):
+            return answer or (None, None, None)
+        fresh = self._ask_public_address(tunnel)
+        if fresh is None and answer:
+            # One failed request does not change where we are.
+            asked_at = now - self._PUBLIC_IP_TTL_S + self._PUBLIC_IP_RETRY_S
+        else:
+            asked_at, answer = now, fresh
+        # Only the current exit: peers change, the cache should not grow.
+        self._public_ip = {key: (asked_at, answer)}
+        return answer or (None, None, None)
+
+    def _ask_public_address(self, tunnel: str | None
+                            ) -> tuple[str, str | None, str | None] | None:
+        # The router's own requests do not follow the rules that send
+        # its clients into a tunnel, so a tunnel is asked by name.
         rc, out = self._run(
-            ["ubus", "call", "cellular.network", "info", "{}"], 1.5)
-        active_slot = None
-        band = None
-        if rc == 0 and out:
-            try:
-                data = json.loads(out)
-                nets = data.get("networks") if isinstance(data, dict) else None
-                if isinstance(nets, list):
-                    for n in nets:
-                        if isinstance(n, dict) and n.get("ipv4", {}).get("ip"):
-                            active_slot = n.get("slot")
-                            cell = n.get("cell_info") or {}
-                            raw_band = cell.get("band")
-                            if isinstance(raw_band, (int, str)) and str(raw_band).strip():
-                                band = (f"B{raw_band}"
-                                        if str(raw_band).isdigit()
-                                        else str(raw_band))
-                            break
-            except ValueError:
-                pass
-
-        carrier = None
-        if active_slot:
-            rc2, out2 = self._run(
-                ["ubus", "call", "cellular.sim", "status", "{}"], 1.0)
-            if rc2 == 0 and out2:
-                try:
-                    sim_data = json.loads(out2)
-                    sims = sim_data.get("sims") if isinstance(sim_data, dict) else None
-                    if isinstance(sims, list):
-                        for s in sims:
-                            if (isinstance(s, dict)
-                                    and str(s.get("slot")) == str(active_slot)):
-                                carrier = s.get("carrier") or s.get("operator")
-                                break
-                except ValueError:
-                    pass
-        return carrier, band
-
-    # 5-minute cache for ipinfo.io results so we don't hammer the
-    # service on every snapshot push (default tick on charging is
-    # also 5 min, so effectively one poll per push). Public IP
-    # rarely changes mid-session and the geo string never does
-    # for a given IP.
-    _PUBLIC_IP_CACHE_TTL_S = 300
-    _public_ip_cached_at: float = 0.0
-    _public_ip_cached: tuple[str | None, str | None] = (None, None)
-
-    def _public_ip_live(self) -> tuple[str | None, str | None]:
-        """Public IP + "City, Country · ISP" string. Two-tier
-        lookup:
-          1. Some GL.iNet builds expose a cached value via
-             `ubus call gl-tracking.public_ip get` - used when
-             present (cheap, no network round-trip from the
-             daemon).
-          2. Fallback to ipinfo.io directly, with a 5-min cache
-             so a tight tick cadence doesn't hammer the service.
-             Required for the Mudi 7 firmware family (`gl-tracking`
-             ubus object isn't present there) - without this the
-             widget's `publicIP` field stayed nil on every daemon
-             push, and the iOS app's snapshot store would lose
-             the IP whenever a daemon push landed after a
-             foreground refresh that had populated it.
-        Either way the daemon-reported tuple matches what the
-        iOS-side ExternalIpProbe writes when the app's open, so
-        the widget shows the same value regardless of which side
-        wrote the snapshot last."""
-        # First try the GL.iNet cache.
-        rc, out = self._run(
-            ["ubus", "call", "gl-tracking.public_ip", "get", "{}"], 1.0)
-        if rc == 0 and out:
-            try:
-                data = json.loads(out)
-                ip = data.get("ip") or data.get("public_ip")
-                if ip:
-                    loc_bits = []
-                    for k in ("city", "region", "country"):
-                        v = data.get(k)
-                        if v:
-                            loc_bits.append(str(v))
-                    return ip, (", ".join(loc_bits)
-                                if loc_bits else None)
-            except ValueError:
-                pass
-
-        # Fallback: direct ipinfo.io poll, cached.
-        now = time.time()
-        if now - self._public_ip_cached_at < self._PUBLIC_IP_CACHE_TTL_S:
-            return self._public_ip_cached
+            ["curl", "-fsS", *(["--interface", tunnel] if tunnel else []),
+             "--connect-timeout", "3", "--max-time", "5",
+             "https://ipinfo.io/json"], 6)
         try:
-            import urllib.request
-            req = urllib.request.Request(
-                "https://ipinfo.io/json",
-                headers={"User-Agent": "glintd/0.4"})
-            with urllib.request.urlopen(req, timeout=4) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            ip = data.get("ip")
-            # ipinfo's "city,region,country" + "org" (e.g.
-            # "AS197207 Lifecell"). Trim the AS prefix to match
-            # the iOS-side rendering.
-            loc_bits = []
-            for k in ("city", "region", "country"):
-                v = data.get(k)
-                if v:
-                    loc_bits.append(str(v))
-            org = data.get("org") or ""
-            if org.startswith("AS"):
-                # "AS12345 Foo Bar" → "Foo Bar"
-                parts = org.split(None, 1)
-                org = parts[1] if len(parts) > 1 else org
-            geo_left = ", ".join(loc_bits) if loc_bits else ""
-            geo = (f"{geo_left} · {org}".strip(" ·")
-                   if (geo_left or org) else None)
-            self._public_ip_cached = (ip, geo)
-            self._public_ip_cached_at = now
-            return self._public_ip_cached
-        except Exception:
-            return self._public_ip_cached
+            data = json.loads(out) if rc == 0 else None
+        except ValueError:
+            data = None         # a captive portal's page
+        if not isinstance(data, dict) or not data.get("ip"):
+            return None
+        place = ", ".join(str(data[k]) for k in ("city", "region", "country")
+                          if data.get(k))
+        org = str(data.get("org") or "")
+        if org.startswith("AS"):        # "AS12345 Foo Bar" -> "Foo Bar"
+            org = org.partition(" ")[2] or org
+        return (data["ip"], " · ".join(x for x in (place, org) if x) or None,
+                data.get("country") or None)
 
-    def _active_tunnel_live(self) -> str | None:
-        """Name of the FIRST WireGuard tunnel with a recent
-        handshake (≤ 3 min old). Returns nil when no tunnel is up.
-        Legacy single-tunnel field kept for older snapshot
-        consumers; new code should call `_active_tunnels_live`
-        and use the full list."""
-        names = self._active_tunnels_live()
-        return names[0] if names else None
-
-    def _active_tunnels_live(self) -> list[str]:
-        """All WireGuard tunnels currently up (handshake within
-        the last 180 s). Used for the widget's split-tunnel
-        display ("M.Home + Primary Tunnel" when both are active).
-        Order is the order `wg show all dump` returns peers - the
-        router-side ordering matches the GL.iNet web UI's "From"
-        column, which is what the user is comparing against."""
+    def _tunnels_up(self) -> dict[str, str]:
+        """WireGuard interfaces with a handshake in the last 3 min, in
+        the router's order, each with its server's address."""
         rc, out = self._run(["wg", "show", "all", "dump"], 1.0)
-        if rc != 0:
-            return []
+        up: dict[str, str] = {}
         now = int(time.time())
-        seen: set[str] = set()
-        out_list: list[str] = []
-        for line in out.splitlines():
+        for line in out.splitlines() if rc == 0 else ():
+            # Interface lines have 5 columns, peers 9.
             cols = line.split("\t")
-            if len(cols) < 9:  # interface lines have 5; peers have 9
-                continue
-            try:
-                last_hs = int(cols[5])
-            except ValueError:
-                continue
-            if last_hs > 0 and now - last_hs < 180:
-                name = cols[0]
-                if name and name not in seen:
-                    seen.add(name)
-                    out_list.append(name)
-        return out_list
+            if len(cols) >= 9 and cols[5].isdigit() \
+                    and 0 < int(cols[5]) and now - int(cols[5]) < 180:
+                up.setdefault(cols[0], cols[3])
+        return up
+
+    def route_key(self, store) -> tuple:
+        """Changes when the traffic starts to take another way: another
+        SIM or uplink, or into or out of a tunnel."""
+        row = store.conn.execute(
+            "SELECT value FROM samples_hot WHERE metric = 'internet.kind' "
+            "ORDER BY ts DESC LIMIT 1").fetchone()
+        up = self._tunnels_up()
+        _, via = self._tunnel_routes(up, _default_route_dev())
+        return (row["value"] if row else None, via, up.get(via or ""))
+
+    def _tunnel_routes(self, up: dict[str, str], dev: str
+                       ) -> tuple[dict[str, str], str | None]:
+        """The tunnels' names from the router's web page, and the one
+        the clients' internet goes through, if any. The same rules as
+        the app's `InternetTunnel`: a tunnel can be up and lead only
+        to an office or a home."""
+        if dev in up:
+            return {}, dev          # older firmware: the main route
+        if not up:
+            return {}, None
+        _, uci = self._run(["uci", "show", "route_policy"], 2.0)
+        rules: dict[str, dict[str, str]] = {}
+        is_on = True
+        for line in uci.splitlines():
+            key, _, value = line.partition("=")
+            value = value.strip("'")
+            if key == "route_policy.global.enabled":
+                is_on = value != "0"
+            elif key.startswith("route_policy.@rule[") and "]." in key:
+                section, _, option = key.partition("].")
+                rules.setdefault(section, {})[option] = value
+        names = {r["via"]: r["name"] for r in rules.values()
+                 if r.get("via") and r.get("name")}
+        wanted = [r["via"] for r in rules.values()
+                  if is_on and r.get("enabled") == "1"
+                  and r.get("via") in up and not r.get("to")]
+        if wanted:
+            _, routes = self._run(
+                ["ip", "-4", "route", "show", "table", "all"], 2.0)
+            defaults = [r.split() for r in routes.splitlines()
+                        if r.startswith("default ")]
+            for iface in wanted:
+                if any(iface in r for r in defaults):
+                    return names, iface
+        return names, None
 
     @staticmethod
     def _run(cmd: list[str], timeout: float) -> tuple[int, str]:

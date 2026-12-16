@@ -1,4 +1,4 @@
-"""get_history + list_metrics handlers."""
+"""History, list_metrics and snapshot handlers."""
 from __future__ import annotations
 import time
 from typing import Any, Optional
@@ -36,6 +36,49 @@ def handle(args: dict[str, Any]) -> dict[str, Any]:
         # latest data overlapping the user's visible window.
         rows = rows[-limit:]
     return {"metric": metric, "tier": tier, "samples": rows}
+
+
+def many_handle(args: dict[str, Any]) -> dict[str, Any]:
+    """get_histories(metrics, since, tier='auto')
+
+    Several series in one reply. "pings.*" stands for every metric
+    that starts with "pings."; names without data are left out.
+
+        {"series": {"battery.pct": [[1730000000, 92], ...], ...}}
+
+    Oldest first, at most 2000 points each. A point of the warm and
+    cool tiers is the average over its bucket.
+    """
+    asked = args.get("metrics")
+    if not isinstance(asked, list) or not asked:
+        return {"error": "metrics is required"}
+    since = args.get("since")
+    if not isinstance(since, int):
+        since = int(time.time()) - 3600
+    tier = args.get("tier", "auto")
+    if tier not in ("auto", "hot", "warm", "cool"):
+        tier = "auto"
+
+    store = open_store()
+    names: dict[str, None] = {}
+    for name in map(str, asked):
+        if name.endswith("*"):
+            names.update((m, None) for m in store.list_metrics()
+                         if m.startswith(name[:-1]))
+        else:
+            names[name] = None
+    series = {}
+    for name in names:
+        rows = store.query(name, since, tier)[-2000:]
+        if rows:
+            series[name] = [[r["ts"], _short(r.get("value", r.get("avg")))]
+                            for r in rows]
+    return {"series": series}
+
+
+def _short(v: float) -> float | int:
+    v = round(v, 2)
+    return int(v) if v == int(v) else v
 
 
 def list_metrics_handle(args: dict[str, Any]) -> dict[str, Any]:
