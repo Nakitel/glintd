@@ -219,6 +219,8 @@ An alert that cannot be sent (often the very reason for it: the
 internet is down) waits for up to 15 min and is sent once the relay
 answers. When no answer comes, the router sends the same signed request
 again, so that the relay can refuse it if the first one did arrive.
+Since 1.1.7 it goes only to phones that are still registered and have
+not muted the event in the meantime.
 
 ## Live Activity updates
 

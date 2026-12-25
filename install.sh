@@ -280,6 +280,8 @@ if [ -z "$SRC" ]; then
     # as well as the last one.
     got=$(version_in "$SRC")
     had=$(version_in "$GLINTD_HOME")
+    # A firmware update takes version.py and leaves the self-update script.
+    [ -n "$had" ] || had=$(sed -n 's/^AT_LEAST="\(.*\)"$/\1/p' "$SELF_UPDATE" 2>/dev/null || true)
     [ "$got" = "$VERSION" ] || die "the server announces $VERSION but has '$got' - try again in a few minutes"
     not_older "$got" "${had:-0}" || die "the server has $got, older than the installed $had - ABORTING"
 fi
@@ -463,6 +465,8 @@ fi
 SERVER="$SERVER"
 ROOT_KEY="$ROOT_KEY"
 REVOKED_KEYS="$REVOKED_KEYS"
+# The version that came with this script.
+AT_LEAST="$(version_in "$SRC")"
 EOF
     cat <<'EOF'
 set -e
@@ -474,12 +478,14 @@ LATEST=$(curl -fsSL --max-time 10 "$SERVER/version.txt" 2>/dev/null \
     | tr -d '\r\n ' || true)
 # Anything but a version is the login page of some Wi-Fi.
 case "$LATEST" in ""|*[!0-9.]*) exit 0 ;; esac
-# 0.10.0 is later than 0.9.0.
-awk -v a="$LATEST" -v b="${INSTALLED:-0}" 'BEGIN {
+# 0.10.0 is later than 0.9.0. After a firmware update there is no
+# glintd, only this script: the version it came with will do then, but
+# nothing older. That is signed too.
+awk -v a="$LATEST" -v b="${INSTALLED:-$AT_LEAST}" -v same="${INSTALLED:+1}" 'BEGIN {
     n = split(a, x, "."); m = split(b, y, ".")
     for (i = 1; i <= (n > m ? n : m); i++)
         if (x[i] + 0 != y[i] + 0) exit !(x[i] + 0 > y[i] + 0)
-    exit 1 }' || exit 0
+    exit same + 0 }' || exit 0
 
 say "${INSTALLED:-none} -> $LATEST, fetching"
 command -v usign >/dev/null 2>&1 || { say "usign missing on this firmware - skipping"; exit 0; }

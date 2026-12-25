@@ -50,6 +50,7 @@ class AlertCase(unittest.TestCase):
             (thresholds, "_clients_now", lambda: self.clients),
             (thresholds, "router_id", lambda: "r1"),
             (thresholds, "push", self.push),
+            (thresholds.recipients, "phones", lambda store: self.tokens),
             (thresholds.time, "time", lambda: self.now),
             (thresholds.time, "monotonic", lambda: self.now),
             (thresholds, "_router_uptime", lambda: self.uptime),
@@ -62,6 +63,7 @@ class AlertCase(unittest.TestCase):
         if self.relay:
             self.pushed.append(kw["event"])
             self.last = kw["payload"]
+            self.reached = kw["tokens"]
         return self.relay, []
 
     def restart(self):
@@ -330,6 +332,51 @@ class Retry(AlertCase):
         self.relay = True
         self.engine.send_waiting()
         self.assertEqual(self.pushed, [])
+
+
+    def test_the_phones_are_those_of_the_moment_it_is_sent(self):
+        def phone(token, *muted):
+            return {**PHONE[0], "token": token, "disabled_events": set(muted)}
+        self.clients = [Clients.client(1)]
+        self.step()
+        for after, reached in (
+                ([phone("a"), phone("b", "client.new")], ["a"]),
+                ([phone("b"), phone("new")], ["b"]),
+                ([phone("a", "client.new")], None), ([], None)):
+            self.tokens, self.relay = [phone("a"), phone("b")], True
+            self.step()
+            self.pushed.clear()
+            self.relay = None
+            self.clients = self.clients + [Clients.client(len(self.clients) + 1)]
+            self.step()
+            self.engine._waiting[0]["ticket"]["X-Nonce"] = "of the old list"
+            self.tokens, self.relay = after, True
+            tickets = []
+            with mock.patch.object(
+                    thresholds, "push",
+                    lambda **kw: tickets.append(dict(kw["ticket"])) or self.push(**kw)):
+                self.engine.send_waiting()
+            self.assertEqual(self.pushed, ["client.new"] if reached else [])
+            self.assertFalse(self.engine.has_waiting)
+            if reached:
+                self.assertEqual((self.reached, tickets), (reached, [{}]))
+
+    def test_strangers_do_not_push_out_the_others(self):
+        self.tokens = [{**PHONE[0], "platform": p}
+                       for p in ("ios", "macos", "android")]
+        self.sim = (1, None)
+        self.step()
+        self.relay, self.sim = None, (2, None)
+        self.step()
+        for i in range(thresholds.STRANGERS_AT_ONCE):
+            self.clients = self.clients + [Clients.client(i + 1)]
+            self.step()
+        self.assertEqual(len(self.engine._waiting), thresholds.RETRY_KEEP)
+        self.now -= 30 * thresholds.STRANGERS_AT_ONCE
+        self.relay = True
+        self.engine.send_waiting()
+        self.assertEqual(self.pushed[:4], ["sim.switched"] * 3 + ["client.new"])
+        self.assertEqual(len(self.pushed), thresholds.RETRY_KEEP)
 
 
 class Sms(AlertCase):

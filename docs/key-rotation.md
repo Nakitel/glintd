@@ -39,6 +39,9 @@ For every install or self-update tick:
    well as the newest, and may have a fault that was fixed since. The
    self-update runs the `install.sh` from inside the tarball for the
    same reason: nothing tells how old one is that is served beside it.
+   Since 1.1.7 this holds after a firmware update too, which removes
+   glintd but not the self-update script: the script knows the version
+   it came with.
 
 Only after all of them pass does any code from the tarball run.
 

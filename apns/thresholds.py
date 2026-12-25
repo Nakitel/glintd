@@ -626,12 +626,27 @@ class ThresholdEngine:
             self._waiting.append({
                 "event": event, "key": key, "cohort": cohort, "tokens": toks,
                 "payload": payload, "until": now + RETRY_FOR_S, "ticket": {}})
-        self._waiting = self._waiting[-RETRY_KEEP:]
+        # Too many: the oldest go, first of those that strangers cause.
+        over = max(0, len(self._waiting) - RETRY_KEEP)
+        gone = sorted(range(len(self._waiting)), key=lambda i:
+                      self._waiting[i]["event"] not in self._untold)[:over]
+        self._waiting = [a for i, a in enumerate(self._waiting)
+                         if i not in gone]
         if time.monotonic() >= self._no_try_before:
             self.send_waiting()
 
     def _send(self, alert: dict) -> bool:
         """False when the alert has not left the router."""
+        if self._store is not None:
+            # It may have waited: not to a phone that has been taken off
+            # or has muted this since.
+            now = recipients.batches(recipients.phones(self._store),
+                                     alert["event"]).get(alert["cohort"], [])
+            still = [t for t in alert["tokens"] if t in now]
+            if still != alert["tokens"]:
+                alert["tokens"], alert["ticket"] = still, {}
+            if not still:
+                return True
         platform, bundle_id, environment = alert["cohort"]
         delivered, dead = push(
             tokens=alert["tokens"], platform=platform, bundle_id=bundle_id,

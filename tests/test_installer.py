@@ -420,6 +420,20 @@ class Install(unittest.TestCase):
         self.assertEqual(self.self_update(), "installed 2.0.1")
         self.assertEqual(r.read("etc/glintd/router_id"), kept["etc/glintd/router_id"])
 
+    def test_no_older_one_after_a_firmware_update(self):
+        """version.py is gone, but not what it said."""
+        r = self.router
+        self.bundle("2.0.10")
+        os.remove(r.path("etc/glintd/version.py"))
+        r.calls()
+        r.publish("2.0.9")
+        self.assertEqual(self.self_update(), "")
+        self.assertIn("older than the installed 2.0.10", self.piped(ok=False))
+        self.assertFalse(r.has("etc/glintd/version.py"))
+        r.publish("2.0.10")
+        self.assertEqual(self.self_update(), "installed 2.0.10")
+        self.assertEqual(self.self_update(), "")
+
     def test_automatic_updates_stay_off(self):
         r = self.router
         self.bundle("2.0.0")
