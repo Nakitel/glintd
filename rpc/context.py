@@ -7,13 +7,13 @@ a sqlite connection to the same DB the daemon writes to. WAL mode
 the writer without locking, which is exactly what we want here.
 """
 from __future__ import annotations
-from glintd.storage.store import Store
+from glintd.storage.store import DB_PATH, SNAPSHOT_PATH, Store, restore
 
 import os
 
 # Production paths. Overridable via env so the CLI / tests work
 # from a source checkout without an /etc/glintd install.
-DEFAULT_DB = os.environ.get("GLINTD_DB", "/tmp/glintd.db")
+DEFAULT_DB = os.environ.get("GLINTD_DB", DB_PATH)
 SCHEMA_PATH = os.environ.get(
     "GLINTD_SCHEMA",
     "/etc/glintd/storage/schema.sql",
@@ -21,4 +21,5 @@ SCHEMA_PATH = os.environ.get(
 
 
 def open_store() -> Store:
+    restore(DEFAULT_DB, SNAPSHOT_PATH, SCHEMA_PATH)
     return Store(DEFAULT_DB, SCHEMA_PATH)

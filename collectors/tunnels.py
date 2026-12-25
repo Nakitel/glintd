@@ -33,49 +33,47 @@ def requires(caps) -> bool:
 
 def collect(caps) -> dict[str, float]:
     out: dict[str, float] = {}
-    if not caps.has_wireguard:
-        return out
-
-    # `wg show all dump` is whitespace-separated, machine-readable.
-    # Format per peer line:
-    #   <iface>  <pubkey>  <preshared>  <endpoint>  <allowed-ips>
-    #     <last-handshake>  <rx-bytes>  <tx-bytes>  <keepalive>
-    try:
-        r = subprocess.run(
-            ["wg", "show", "all", "dump"],
-            capture_output=True, text=True, timeout=2.0)
-        if r.returncode != 0:
-            return out
-    except (OSError, subprocess.TimeoutExpired):
-        return out
-
     now = int(time.time())
     seen_iface: dict[str, int] = {}
-    for line in r.stdout.splitlines():
-        cols = line.split("\t")
-        # `wg show all dump` prepends iface to every line:
-        # interface rows have 5 cols (iface privkey pubkey
-        # listen-port fwmark); peer rows have 9 cols (iface
-        # pubkey psk endpoint allowed-ips last-hs rx tx keepalive).
-        # We want peers; skip iface rows + any malformed lines.
-        if len(cols) < 9:
-            continue
-        iface = cols[0]
+    for p in peers() or ():
         # Multiple peers on a single iface: index them by order
         # of appearance so the metric name is stable across
         # samples (we don't want it to depend on pubkey, which is
         # a 44-char base64 string and noisy in graph legends).
-        idx = seen_iface.get(iface, 0)
-        seen_iface[iface] = idx + 1
-        peer_id = f"{iface}-{idx}"
-        try:
-            last_hs = int(cols[5])  # unix seconds, 0 = never
-            rx = int(cols[6])
-            tx = int(cols[7])
-        except ValueError:
-            continue
-        if last_hs > 0:
-            out[f"tunnels.wg.{peer_id}.handshake_age_s"] = float(now - last_hs)
-        out[f"tunnels.wg.{peer_id}.rx_bytes"] = float(rx)
-        out[f"tunnels.wg.{peer_id}.tx_bytes"] = float(tx)
+        idx = seen_iface.get(p["interface"], 0)
+        seen_iface[p["interface"]] = idx + 1
+        prefix = f"tunnels.wg.{p['interface']}-{idx}"
+        if p["handshake"]:
+            out[f"{prefix}.handshake_age_s"] = float(now - p["handshake"])
+        out[f"{prefix}.rx_bytes"] = float(p["rx"])
+        out[f"{prefix}.tx_bytes"] = float(p["tx"])
+    return out
+
+
+def peers() -> list[dict] | None:
+    """All WireGuard peers in the router's order. `endpoint` is "" for
+    one that has not connected to us yet, `handshake` is unix seconds, 0
+    for never. None when `wg` failed."""
+    try:
+        r = subprocess.run(
+            ["wg", "show", "all", "dump"],
+            capture_output=True, text=True, timeout=2.0)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return parse(r.stdout) if r.returncode == 0 else None
+
+
+def parse(dump: str) -> list[dict]:
+    """`wg show all dump` prepends iface to every line: interface rows
+    have 5 cols (iface privkey pubkey listen-port fwmark); peer rows
+    have 9 cols (iface pubkey psk endpoint allowed-ips last-hs rx tx
+    keepalive)."""
+    out = []
+    for line in dump.splitlines():
+        cols = line.split("\t")
+        if len(cols) >= 9 and all(c.isdigit() for c in cols[5:8]):
+            out.append({"interface": cols[0],
+                        "endpoint": "" if cols[3] == "(none)" else cols[3],
+                        "handshake": int(cols[5]),
+                        "rx": int(cols[6]), "tx": int(cols[7])})
     return out

@@ -9,16 +9,32 @@
 #     sh /tmp/glintd-bundle/install.sh
 #
 # Runs as root (which is the default user on GL.iNet). Idempotent -
-# re-running it upgrades in place.
+# re-running it upgrades in place. The version that is installed goes on
+# running until the new one is known to load, and comes back if anything
+# goes wrong after that. /etc/glintd/uninstall.sh removes everything.
 
 set -eu
 
 GLINTD_HOME="/etc/glintd"
 INIT_SCRIPT="/etc/init.d/glintd"
-RPC_REG="/etc/glintd/ubus-register.sh"
+SELF_UPDATE="$GLINTD_HOME/self-update.sh"
 LOG="/tmp/glintd-install.log"
+LOCK="/tmp/glintd-install.lock"
+READY="/var/run/glintd/ready"       # daemon.py writes it
+SERVER="https://glint.nakitel.com/glintd"
 
-log() { echo "[$(date '+%H:%M:%S')] $*" | tee -a "$LOG" >&2; }
+# The offline key every release chains to; see docs/key-rotation.md. It
+# never rotates.
+ROOT_KEY="RWQM45Ps/jmIfrk8y6EICpcJ0WKrUCGCoVvJ1dPnGVTSwfEeXXcoXkqw"
+# Release keys that must not be trusted any more, though the root key has
+# signed them: the second line of each release.pub, with spaces between.
+REVOKED_KEYS=""
+
+# The app may be gone before we are done. Writing to a closed connection
+# must not end the script halfway.
+trap '' HUP PIPE
+
+log() { echo "[$(date '+%H:%M:%S')] $*" | tee -a "$LOG" >&2 || true; }
 die() { log "ERROR: $*"; exit 1; }
 
 # procd's own liveness check is the authority when the init
@@ -29,6 +45,30 @@ die() { log "ERROR: $*"; exit 1; }
 rpcd_running() {
     /etc/init.d/rpcd running >/dev/null 2>&1 && return 0
     pgrep rpcd >/dev/null 2>&1
+}
+
+# As the init script names it, and nobody else: an editor or a `tail` has
+# the path further on in its command line.
+daemon_pid() { pgrep -f "^python3 $GLINTD_HOME/daemon.py" | head -n 1; }
+
+# Straight through procd: the init script's `stop` also tells every
+# phone that the router is shutting down. Then wait: the daemon writes
+# its history to flash on the way out.
+stop_daemon() {
+    ubus call service delete '{"name":"glintd"}' >>"$LOG" 2>&1 || true
+    _n=0
+    while [ -n "$(daemon_pid)" ] && [ "$_n" -lt 10 ]; do
+        sleep 1
+        _n=$((_n + 1))
+    done
+}
+
+# Writes a file from stdin, all of it or nothing: a full flash cuts short
+# what is written in place.
+put() {  # file, mode
+    cat > "$1.new" && chmod "$2" "$1.new" && mv "$1.new" "$1" && return 0
+    rm -f "$1.new" || true
+    die "couldn't write $1 - is the router's storage full?"
 }
 
 # opkg takes a global lock (/var/lock/opkg.lock) and gives up the
@@ -68,54 +108,71 @@ opkg_retry() {
     done
 }
 
+# One at a time: the app and the nightly update can meet here.
+n=0
+until mkdir "$LOCK" 2>/dev/null; do
+    if [ "$n" -ge 2 ] \
+       && ! kill -0 "$(cat "$LOCK/pid" 2>/dev/null || echo none)" 2>/dev/null; then
+        rm -rf "$LOCK"      # that one did not get to its end
+        continue
+    fi
+    [ "$n" -lt 60 ] || die "another install has been running for 3 minutes - wait for it, or restart the router"
+    [ "$n" -gt 0 ] || log "another install is running - waiting for it to finish"
+    n=$((n + 1))
+    sleep 3
+done
+echo $$ > "$LOCK/pid"
+WORK=$(mktemp -d /tmp/glintd-work.XXXXXX)
+NEW="$GLINTD_HOME/.new"
+OLD="$GLINTD_HOME/.old"
+SRC=""
+# Not empty from when the old version stops until the new one runs.
+CHANGING=""
+go_back() {
+    stop_daemon
+    for part in $PARTS; do
+        [ -e "$OLD/$part" ] || continue
+        rm -rf "${GLINTD_HOME:?}/$part"
+        mv "$OLD/$part" "$GLINTD_HOME/"
+    done
+    "$INIT_SCRIPT" start
+    log "went back to glintd $(version_in "$GLINTD_HOME")"
+}
+clean_up() {
+    set +e
+    [ -z "$CHANGING" ] || go_back
+    rm -rf "$WORK" "$NEW" "$OLD" "$LOCK"
+    # Where the app puts what it brought. /tmp is memory.
+    case "$SRC" in
+        /tmp/glintd-bundle*) rm -rf /tmp/glintd-bundle /tmp/glintd-bundle.tar.gz ;;
+    esac
+}
+trap clean_up EXIT
+trap 'exit 1' INT TERM
+
+rm -f "$LOG"
 log "glintd installer starting"
 
-# 1. Sanity - we need python3 and sqlite3. opkg ships -light
-#    builds on every recent GL.iNet release; skip install only
-#    if they're already there.
-#
-# `python3-urllib` is non-obvious: GL.iNet 4.x firmware (BE3600 /
-# Slate 7, model id be9300) ships `python3-light` packaged WITHOUT
-# the urllib stdlib, so even `from pathlib import Path` blows up
-# at import-time with `ModuleNotFoundError: No module named
-# 'urllib'` (pathlib does an internal `from urllib.parse import
-# quote_from_bytes`). The relay client uses `urllib.request`
-# directly anyway, so we'd hit it on the second tick at the
-# latest. Older firmwares (Mudi 7 / E5800) bundle urllib inside
-# python3-base and the package install no-ops there - opkg with
-# `--force-reinstall=no`-equivalent default just skips an
-# already-satisfied dep, so listing it unconditionally is safe.
-need_pkg=""
-command -v python3 >/dev/null 2>&1 || need_pkg="$need_pkg python3-light"
-[ -e /usr/lib/python3*/sqlite3/__init__.py ] 2>/dev/null \
-    || need_pkg="$need_pkg python3-sqlite3"
-# GL.iNet 4.x firmware doesn't include `urllib`, the SSL
-# extension, or the codecs registry in `python3-light`. We add
-# all three unconditionally - opkg silently no-ops on already-
-# installed packages, so older firmwares (Mudi 7) where
-# `python3-base` already bundles them don't pay anything.
-# Symptoms when missing:
-#   urllib  → `from pathlib import Path` raises
-#             `ModuleNotFoundError: urllib` at daemon import.
-#   ssl     → `import ssl` raises `ModuleNotFoundError: _ssl`,
-#             which `apns/relay_client.py` hits on every push.
-#   codecs  → urllib's hostname encoding for the relay's domain
-#             raises `LookupError: unknown encoding: idna` on
-#             every push tick (silently dropping ALL events).
-#             Observed on GL-BE3600 / Slate 7 stock firmware.
-need_pkg="$need_pkg python3-urllib python3-openssl python3-codecs"
+# 1. Python with what the daemon imports. GL.iNet ships different
+#    subsets: 4.x on the Slate 7 (BE3600) has python3-light without
+#    urllib (pathlib needs it), ssl and the idna codec (needed to
+#    connect to a host by name), the Mudi 7 has them all. So ask Python
+#    itself. With everything there, no feed has to be reachable.
 command -v ubus >/dev/null 2>&1 || die "ubus not found - not an OpenWrt box?"
-
-if [ -n "$need_pkg" ]; then
+if [ ! -x /etc/init.d/rpcd ]; then
+    die "rpcd is not installed on this firmware - Glint needs it to publish 'mudi.glintd' on ubus. Run \`opkg update && opkg install rpcd\` on the router, then re-run this installer."
+fi
+python_complete() {
+    python3 -c 'import dataclasses, encodings.idna, hashlib, hmac, http.client, json, pathlib, secrets, sqlite3, ssl' \
+        >>"$LOG" 2>&1
+}
+if ! python_complete; then
+    need_pkg="python3-light python3-sqlite3 python3-urllib python3-openssl python3-codecs"
     log "installing dependencies: $need_pkg"
-    # `opkg update` writes the package index to /var/opkg-lists.
     # Older travel routers (Mudi V2) sometimes can't reach
     # downloads.openwrt.org - bad DNS upstream, IPv6 black-hole,
-    # repo URL no longer reachable. We don't want a flaky
-    # update to block the install when a previous run already
-    # cached a usable index. Try the update; fall through to
-    # the install regardless and only `die` if BOTH fail to
-    # produce a working package set.
+    # repo URL no longer reachable. A previous run may have cached
+    # a usable index: go on to the install regardless.
     if opkg_retry update; then
         log "opkg update succeeded"
     else
@@ -126,6 +183,7 @@ if [ -n "$need_pkg" ]; then
         log "opkg install $need_pkg failed - see $LOG"
         die "couldn't install dependencies ($need_pkg). If $LOG mentions \`Could not lock\`, another install (the Glint app, or the nightly self-update) is still running - wait a minute and try again. Otherwise run \`opkg update && opkg install $need_pkg\` manually on the router after fixing its internet/DNS."
     fi
+    python_complete || die "Python on this router still lacks something glintd needs - see the end of $LOG"
 fi
 
 # Best-effort: install `coreutils-base64` if the firmware's busybox
@@ -148,159 +206,148 @@ fi
 #     whole install on an otherwise-working router.
 if ! command -v base64 >/dev/null 2>&1; then
     log "installing coreutils-base64 (best-effort, speeds up Glint SMS scan)"
+    # The package lists are in memory: after a boot there are none.
     opkg_retry install coreutils-base64 \
+        || { opkg_retry update && opkg_retry install coreutils-base64; } \
         || log "coreutils-base64 install failed - companion SMS scan will use the slower openssl fallback (still functional)"
 fi
 
-# 2. Lay out the source tree under /etc/glintd. Source location
-#    depends on caller - `curl | sh` mode pulls the tarball from
-#    glint.nakitel.com first; manual mode finds the files we
-#    already scp'd into /tmp/glintd-bundle/ or alongside this
-#    script.
-SRC=""
-# Probe each candidate for the FULL set of top-level files we need
-# to copy. Listing every required file here keeps the cache check
-# honest: any missing piece forces a fresh tarball fetch instead
-# of silently picking up a half-stale `/tmp/glintd-bundle/` from
-# a previous install whose layout doesn't match the current one.
-for cand in /tmp/glintd-bundle /tmp/glintd "$(dirname "$0")"; do
-    if [ -f "$cand/daemon.py" ] \
-       && [ -f "$cand/capabilities.py" ] \
-       && [ -f "$cand/version.py" ]; then
-        SRC="$cand"
-        break
-    fi
-done
+# 2. Find the source tree: the folder named in GLINTD_SRC, or the one
+#    this script is in (the app and `scp` put them side by side). From
+#    `curl | sh` there is neither, and it comes from the server. A folder
+#    that somebody else left in /tmp is never used.
+version_in() { awk -F\" '/^VERSION =/ {print $2; exit}' "$1/version.py" 2>/dev/null || true; }
+# Whether version $1 is $2 or later. busybox `sort` has no -V everywhere.
+not_older() {
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        n = split(a, x, "."); m = split(b, y, ".")
+        for (i = 1; i <= (n > m ? n : m); i++)
+            if (x[i] + 0 != y[i] + 0) exit !(x[i] + 0 > y[i] + 0)
+        exit 0 }'
+}
+here="$(dirname "$0")"
+if [ -n "${GLINTD_SRC:-}" ]; then
+    SRC="$GLINTD_SRC"
+elif [ -f "$0" ] && [ -f "$here/daemon.py" ] && [ -f "$here/version.py" ]; then
+    SRC="$here"
+fi
 if [ -z "$SRC" ]; then
+    # The self-update of 1.1.5 and older unpacks it here for us.
+    case "$here" in /tmp/glintd-self-update.*) rm -rf /tmp/glintd-bundle ;; esac
     log "fetching glintd.tar.gz from glint.nakitel.com"
-    mkdir -p /tmp/glintd-bundle
-    TARBALL=/tmp/glintd-bundle/glintd.tar.gz
-    SIGFILE=/tmp/glintd-bundle/glintd.tar.gz.sig
     # Resolve current version first so we can suffix the tarball
     # URL with `?v=<version>`. Cloudflare treats query strings as
     # part of the cache key, so each release gets a fresh edge
     # cache and a stale negative cache from a previous deploy
     # (e.g. a 404 served while the file was still being uploaded)
     # can't poison the next release's URL for hours.
-    VERSION=$(curl -fsSL --max-time 10 \
-        "https://glint.nakitel.com/glintd/version.txt" 2>/dev/null \
+    VERSION=$(curl -fsSL --max-time 10 "$SERVER/version.txt" 2>/dev/null \
         | tr -d '\r\n ' || true)
-    [ -n "$VERSION" ] || die "couldn't fetch version stamp - check internet on the router"
-    RELEASE_PUB=/tmp/glintd-bundle/release.pub
-    RELEASE_SIG=/tmp/glintd-bundle/release.pub.sig
-    if ! curl -fsSL --max-time 60 -o "$TARBALL" \
-            "https://glint.nakitel.com/glintd/glintd.tar.gz?v=$VERSION" \
-       || ! curl -fsSL --max-time 30 -o "$SIGFILE" \
-            "https://glint.nakitel.com/glintd/glintd.tar.gz.sig?v=$VERSION" \
-       || ! curl -fsSL --max-time 30 -o "$RELEASE_PUB" \
-            "https://glint.nakitel.com/glintd/release.pub" \
-       || ! curl -fsSL --max-time 30 -o "$RELEASE_SIG" \
-            "https://glint.nakitel.com/glintd/release.pub.sig"; then
+    case "$VERSION" in
+        ""|*[!0-9.]*) die "couldn't fetch version stamp - check internet on the router" ;;
+    esac
+    if ! curl -fsSL --max-time 60 -o "$WORK/glintd.tar.gz" "$SERVER/glintd.tar.gz?v=$VERSION" \
+       || ! curl -fsSL --max-time 30 -o "$WORK/glintd.tar.gz.sig" "$SERVER/glintd.tar.gz.sig?v=$VERSION" \
+       || ! curl -fsSL --max-time 30 -o "$WORK/release.pub" "$SERVER/release.pub?v=$VERSION" \
+       || ! curl -fsSL --max-time 30 -o "$WORK/release.pub.sig" "$SERVER/release.pub.sig?v=$VERSION"; then
         die "couldn't fetch glintd tarball, signature, or release key - check internet on the router"
     fi
     if ! command -v usign >/dev/null 2>&1; then
         die "usign not found - this firmware is too old for signed glintd installs (need OpenWrt 21+)"
     fi
     # Two-tier signature chain. Only the root public key is
-    # embedded in this script - it never rotates. The release
-    # public key is fetched from the server every time and
-    # verified by the embedded root key, so a compromised
-    # release.sec can be rotated without re-flashing routers
-    # (publish a new release.pub.sig signed by the offline root
-    # key; cron picks it up on the next tick). A compromised
-    # root.sec is the disaster scenario - requires a fresh
-    # install.sh shipped through the app's bundled installer.
-    ROOT_PUB=/tmp/glintd-bundle/root.pub
-    cat > "$ROOT_PUB" <<'ROOT_PUB_EOF'
-untrusted comment: glintd ROOT signing key (offline) public key
-RWQM45Ps/jmIfrk8y6EICpcJ0WKrUCGCoVvJ1dPnGVTSwfEeXXcoXkqw
-ROOT_PUB_EOF
-    # Step 1: verify the release public key against the embedded
-    # offline-root key.
-    if ! usign -V -m "$RELEASE_PUB" -p "$ROOT_PUB" -x "$RELEASE_SIG" >/dev/null 2>&1; then
+    # embedded in this script. The release public key is fetched
+    # from the server every time and verified by the root key, so a
+    # compromised release.sec can be rotated without re-flashing
+    # routers. A compromised root.sec is the disaster scenario -
+    # requires a fresh install.sh shipped through the app's bundled
+    # installer.
+    printf 'untrusted comment: glintd ROOT signing key\n%s\n' "$ROOT_KEY" > "$WORK/root.pub"
+    if ! usign -V -m "$WORK/release.pub" -p "$WORK/root.pub" -x "$WORK/release.pub.sig" >/dev/null 2>&1; then
         die "release.pub signature does not chain to root - ABORTING (suspected key compromise or MITM)"
     fi
-    # Step 2: verify the tarball against the now-trusted release key.
-    if ! usign -V -m "$TARBALL" -p "$RELEASE_PUB" -x "$SIGFILE" >/dev/null 2>&1; then
-        rm -f "$TARBALL" "$SIGFILE"
+    case " $REVOKED_KEYS " in
+        *" $(sed -n 2p "$WORK/release.pub") "*) die "release.pub has been revoked - ABORTING" ;;
+    esac
+    if ! usign -V -m "$WORK/glintd.tar.gz" -p "$WORK/release.pub" -x "$WORK/glintd.tar.gz.sig" >/dev/null 2>&1; then
         die "tarball signature verification failed - forged or corrupted, ABORTING"
     fi
     log "signature chain verified ✓ (root → release → tarball)"
-    if ! tar -xzf "$TARBALL" -C /tmp/glintd-bundle; then
-        die "tarball extraction failed"
-    fi
-    SRC="/tmp/glintd-bundle"
+    SRC="$WORK/src"
+    mkdir "$SRC"
+    tar -xzf "$WORK/glintd.tar.gz" -C "$SRC" || die "tarball extraction failed"
+    # The signature says who made it, not when. An old release is signed
+    # as well as the last one.
+    got=$(version_in "$SRC")
+    had=$(version_in "$GLINTD_HOME")
+    [ "$got" = "$VERSION" ] || die "the server announces $VERSION but has '$got' - try again in a few minutes"
+    not_older "$got" "${had:-0}" || die "the server has $got, older than the installed $had - ABORTING"
 fi
-log "installing from $SRC"
+log "installing glintd $(version_in "$SRC") from $SRC"
 
-# Stop the running daemon ONLY now that we have a verified
-# source tree ready to copy in. Earlier revisions stopped the
-# daemon before the signature check, which meant a tampered or
-# corrupted tarball left the router with no daemon at all until
-# procd's keepalive kicked in. With the stop deferred to here,
-# any verify/fetch failure aborts cleanly with the previous
-# daemon still running.
-if [ -x "$INIT_SCRIPT" ]; then
-    log "stopping previous glintd"
-    # Straight through procd: the init script's `stop` also tells every
-    # phone that the router is shutting down.
-    ubus call service delete '{"name":"glintd"}' >>"$LOG" 2>&1 || true
-fi
+# Copy next to the installed version, on the same flash, and load the
+# copy: a full disk or a module this Python lacks shows here, with the
+# old daemon still running. This installer itself is not copied.
+PARTS="capabilities.py daemon.py collectors storage rpc apns version.py"
+rm -rf "$NEW" "$OLD"
+mkdir -p "$NEW/glintd" "$OLD"
+for part in $PARTS; do
+    cp -R "$SRC/$part" "$NEW/glintd/" \
+        || die "couldn't copy glintd to $GLINTD_HOME - is the router's storage full?"
+done
+chmod +x "$NEW/glintd/daemon.py"
+( cd "$NEW" && PYTHONPATH="$NEW" python3 -B -c 'import glintd.daemon, glintd.rpc.cli
+glintd.daemon.discover()' ) >>"$LOG" 2>&1 \
+    || die "this version does not load on this router - see the end of $LOG. Nothing was changed."
 
-mkdir -p "$GLINTD_HOME"
-# Copy everything except this installer (which lives outside
-# $GLINTD_HOME) and any local dev artefacts.
-cp -R "$SRC/capabilities.py" "$SRC/daemon.py" "$SRC/version.py" "$GLINTD_HOME/"
-cp -R "$SRC/collectors" "$SRC/storage" "$SRC/rpc" "$SRC/apns" "$GLINTD_HOME/"
-chmod +x "$GLINTD_HOME/daemon.py"
+# From here to step 8 the old version is still running. Every file fits
+# both, so whatever fails has changed nothing.
 
 # 3. router_id + router_secret - stable per-install credentials.
 #    router_id is the public tenant key the relay routes by;
 #    router_secret is the HMAC key the daemon signs every push
-#    request with. Both written 0600 root-only. The relay's
-#    matching record is created on first authenticated request
-#    (tofu - first signature observed for a router_id wins).
-#    Re-running the installer doesn't rotate either; uninstall
-#    first if you want fresh creds.
-if [ ! -f "$GLINTD_HOME/router_id" ]; then
-    head -c 16 /dev/urandom | hexdump -ve '1/1 "%02x"' | head -c 32 \
-        > "$GLINTD_HOME/router_id"
-    chmod 600 "$GLINTD_HOME/router_id"
-    log "wrote new router_id"
-fi
-if [ ! -f "$GLINTD_HOME/router_secret" ]; then
-    head -c 32 /dev/urandom | hexdump -ve '1/1 "%02x"' | head -c 64 \
-        > "$GLINTD_HOME/router_secret"
-    chmod 600 "$GLINTD_HOME/router_secret"
-    log "wrote new router_secret"
+#    request with. Both written 0600 root-only. The app, or the daemon
+#    itself, gives the pair to the relay when the first phone turns
+#    notifications on; the first secret for an id wins, so they are only
+#    ever made together. Re-running the installer doesn't rotate them;
+#    uninstall first if you want fresh creds.
+is_whole() {  # name, length. A power cut can leave an empty file.
+    [ "$(wc -c 2>/dev/null < "$GLINTD_HOME/$1" || echo 0)" -ge "$2" ]
+}
+new_credential() {  # name, bytes
+    ( umask 077
+      head -c "$2" /dev/urandom | hexdump -ve '1/1 "%02x"' > "$GLINTD_HOME/$1.new" )
+    is_whole "$1.new" $(($2 * 2)) \
+        || die "couldn't write $GLINTD_HOME/$1 - is the router's storage full?"
+    mv "$GLINTD_HOME/$1.new" "$GLINTD_HOME/$1"
+    log "wrote new $1"
+}
+if ! is_whole router_id 32 2>/dev/null || ! is_whole router_secret 64 2>/dev/null; then
+    new_credential router_id 16
+    new_credential router_secret 32
 fi
 
 # 4. ubus registration shim. ubus' shell-out method dispatches
 #    `mudi.glintd.<method>` calls to our CLI. The standalone
-#    file makes it easy to test (`/etc/glintd/glintd-rpc ping`)
+#    file makes it easy to test (`/etc/glintd/glintd-rpc.sh ping`)
 #    without going through ubus.
-cat > "$GLINTD_HOME/glintd-rpc.sh" <<'EOF'
+put "$GLINTD_HOME/glintd-rpc.sh" 755 <<'EOF'
 #!/bin/sh
 # Args:  <method> [json-args]
 # rpcd's exec plugin spawns us with a stripped env (no PYTHONPATH),
 # so we set it here. `/etc` is the parent of `/etc/glintd`, which
 # lets `import glintd.rpc.cli` resolve.
 #
-# GLINTD_DB pins the handler to the daemon's live working sqlite
-# (/tmp/glintd.db on tmpfs) - the same connection the daemon's
-# main loop and snapshot_pusher use. The persistent snapshot at
-# /etc/glintd/state.db is a periodic-flush mirror, not a live
-# store: if RPC writes there, the next daemon flush overwrites
-# the file with the daemon's live state and any RPC-written rows
-# (push tokens, preferences) vanish.
-PYTHONPATH=/etc GLINTD_DB=/tmp/glintd.db exec python3 -m glintd.rpc.cli "$@"
+# The handler opens the daemon's live database in /var/run/glintd. The
+# snapshot at /etc/glintd/state.db is only a copy for the next boot:
+# what somebody wrote there would be gone with the next flush.
+PYTHONPATH=/etc exec python3 -m glintd.rpc.cli "$@"
 EOF
-chmod +x "$GLINTD_HOME/glintd-rpc.sh"
 
 # 5. procd init script. Restarts the daemon on crash, captures
 #    stdout/err to syslog, runs as root (we need raw socket
 #    access for ping + privileged sysfs reads).
-cat > "$INIT_SCRIPT" <<EOF
+put "$INIT_SCRIPT" 755 <<EOF
 #!/bin/sh /etc/rc.common
 USE_PROCD=1
 START=99
@@ -324,7 +371,9 @@ start_service() {
     procd_open_instance
     procd_set_param command python3 $GLINTD_HOME/daemon.py
     procd_set_param env PYTHONPATH=/etc
-    procd_set_param respawn
+    # Every 30 s for as long as it takes. By default procd gives up for
+    # good after a few crashes in a row.
+    procd_set_param respawn 3600 30 0
     procd_set_param stdout 1
     procd_set_param stderr 1
     procd_close_instance
@@ -355,14 +404,13 @@ stop_service() {
     wait \$NOTIFY_PID 2>/dev/null
 }
 EOF
-chmod +x "$INIT_SCRIPT"
 
 # 6. Wire up the ubus method handler. ubus reads
 #    /usr/share/ubus/json/<file>.json on registration, but our
 #    method needs to shell out - easier to use rpcd's `exec`
 #    plugin which is enabled on every GL.iNet build.
 mkdir -p /usr/share/rpcd/acl.d
-cat > /usr/share/rpcd/acl.d/glintd.json <<'EOF'
+put /usr/share/rpcd/acl.d/glintd.json 644 <<'EOF'
 {
     "glintd": {
         "description": "Glint companion daemon RPC",
@@ -376,19 +424,18 @@ cat > /usr/share/rpcd/acl.d/glintd.json <<'EOF'
 EOF
 
 mkdir -p /usr/libexec/rpcd
-cat > /usr/libexec/rpcd/mudi.glintd <<EOF
+put /usr/libexec/rpcd/mudi.glintd 755 <<EOF
 #!/bin/sh
 case "\$1" in
     list)
-        echo '{"ping":{},"get_history":{"metric":"str","since":0,"tier":"str"},"list_metrics":{},"get_events":{"limit":0},"get_internet_history":{"since":0,"until":0,"limit":0},"get_snapshot":{"metrics":[]},"register_device_token":{"token":"str","platform":"str","bundle_id":"str","disabled_events":[]},"unregister_device_token":{"token":"str"},"set_push_preferences":{"token":"str","disabled_events":[]},"get_router_credentials":{},"test_push":{"title":"str","body":"str"}}'
+        echo '{"ping":{},"get_history":{"metric":"str","since":0,"tier":"str"},"get_histories":{"metrics":[],"since":0,"tier":"str"},"list_metrics":{},"get_events":{"limit":0},"get_internet_history":{"since":0,"until":0,"limit":0},"get_snapshot":{"metrics":[]},"register_device_token":{"token":"str","platform":"str","bundle_id":"str","disabled_events":[]},"unregister_device_token":{"token":"str"},"set_push_preferences":{"token":"str","disabled_events":[]},"get_router_credentials":{},"test_push":{"title":"str","body":"str"}}'
     ;;
     call)
-        read input
+        read -r input
         $GLINTD_HOME/glintd-rpc.sh "\$2" "\$input"
     ;;
 esac
 EOF
-chmod +x /usr/libexec/rpcd/mudi.glintd
 
 # 7. Self-update script + cron.
 #    The companion app's bundled installer is the primary update
@@ -399,116 +446,92 @@ chmod +x /usr/libexec/rpcd/mudi.glintd
 #    against the public version.txt, fetches + reinstalls when
 #    newer. No-op when offline or up to date - quiet, no email
 #    alerts, log line in syslog.
-SELF_UPDATE="$GLINTD_HOME/self-update.sh"
-cat > "$SELF_UPDATE" <<'EOF'
+#
+#    The app switches it off by removing the line from the crontab.
+#    An update must not switch it on again.
+AUTO_UPDATE=1
+if [ -e "$SELF_UPDATE" ] \
+   && ! grep -q 'glintd/self-update.sh' /etc/crontabs/root 2>/dev/null; then
+    AUTO_UPDATE=0
+fi
+{
+    cat <<EOF
 #!/bin/sh
 # glintd self-update - periodic check against the public
 # version-stamp endpoint, idempotent reinstall when newer.
-# Verifies an Ed25519 signature on the tarball before running it.
+# Verifies Ed25519 signatures before it runs anything.
+SERVER="$SERVER"
+ROOT_KEY="$ROOT_KEY"
+REVOKED_KEYS="$REVOKED_KEYS"
+EOF
+    cat <<'EOF'
 set -e
-GLINTD_HOME="/etc/glintd"
-LATEST_URL="https://glint.nakitel.com/glintd/version.txt"
-TARBALL_URL="https://glint.nakitel.com/glintd/glintd.tar.gz"
-SIG_URL="https://glint.nakitel.com/glintd/glintd.tar.gz.sig"
-INSTALL_URL="https://glint.nakitel.com/glintd/install.sh"
-INSTALL_SIG_URL="https://glint.nakitel.com/glintd/install.sh.sig"
-RELEASE_PUB_URL="https://glint.nakitel.com/glintd/release.pub"
-RELEASE_PUB_SIG_URL="https://glint.nakitel.com/glintd/release.pub.sig"
+say() { logger -t glintd "self-update: $*"; }
 
-INSTALLED=$(awk -F\" '/^VERSION =/ {print $2; exit}' \
-    "$GLINTD_HOME/version.py" 2>/dev/null || echo "")
-LATEST=$(curl -fsSL --max-time 10 "$LATEST_URL" 2>/dev/null \
+version_in() { awk -F\" '/^VERSION =/ {print $2; exit}' "$1/version.py" 2>/dev/null || true; }
+INSTALLED=$(version_in /etc/glintd)
+LATEST=$(curl -fsSL --max-time 10 "$SERVER/version.txt" 2>/dev/null \
     | tr -d '\r\n ' || true)
+# Anything but a version is the login page of some Wi-Fi.
+case "$LATEST" in ""|*[!0-9.]*) exit 0 ;; esac
+# 0.10.0 is later than 0.9.0.
+awk -v a="$LATEST" -v b="${INSTALLED:-0}" 'BEGIN {
+    n = split(a, x, "."); m = split(b, y, ".")
+    for (i = 1; i <= (n > m ? n : m); i++)
+        if (x[i] + 0 != y[i] + 0) exit !(x[i] + 0 > y[i] + 0)
+    exit 1 }' || exit 0
 
-if [ -z "$LATEST" ] || [ "$INSTALLED" = "$LATEST" ]; then
-    exit 0
-fi
-
-# Version compare via `sort -V` so 0.10.0 > 0.9.0 stays correct
-# once minors hit double digits. Falls back to lexicographic
-# compare on busybox builds without -V (rare on OpenWrt 21+).
-NEWER=$(printf '%s\n%s\n' "$INSTALLED" "$LATEST" \
-    | sort -V 2>/dev/null | tail -1 || echo "$LATEST")
-[ "$NEWER" = "$LATEST" ] || exit 0
-[ "$NEWER" = "$INSTALLED" ] && exit 0
-
-logger -t glintd "self-update: $INSTALLED -> $LATEST, fetching"
+say "${INSTALLED:-none} -> $LATEST, fetching"
+command -v usign >/dev/null 2>&1 || { say "usign missing on this firmware - skipping"; exit 0; }
 TMP=$(mktemp -d /tmp/glintd-self-update.XXXXXX)
 trap 'rm -rf "$TMP"' EXIT
-if ! curl -fsSL --max-time 60 -o "$TMP/install.sh" "$INSTALL_URL?v=$LATEST" \
-   || ! curl -fsSL --max-time 30 -o "$TMP/install.sh.sig" "$INSTALL_SIG_URL?v=$LATEST" \
-   || ! curl -fsSL --max-time 60 -o "$TMP/glintd.tar.gz" "$TARBALL_URL?v=$LATEST" \
-   || ! curl -fsSL --max-time 30 -o "$TMP/glintd.tar.gz.sig" "$SIG_URL?v=$LATEST" \
-   || ! curl -fsSL --max-time 30 -o "$TMP/release.pub" "$RELEASE_PUB_URL" \
-   || ! curl -fsSL --max-time 30 -o "$TMP/release.pub.sig" "$RELEASE_PUB_SIG_URL"; then
-    logger -t glintd "self-update: download failed - will retry tomorrow"
-    exit 0
-fi
+for f in glintd.tar.gz glintd.tar.gz.sig release.pub release.pub.sig; do
+    curl -fsSL --max-time 60 -o "$TMP/$f" "$SERVER/$f?v=$LATEST" \
+        || { say "download failed - will retry tomorrow"; exit 0; }
+done
 
-# Two-tier signature chain (see install.sh). The embedded key is
-# the OFFLINE ROOT - never rotates. release.pub is fetched and
-# verified each tick so a compromised release.sec rotates with
-# the next cron run.
-cat > "$TMP/root.pub" <<'ROOT_PUB_EOF'
-untrusted comment: glintd ROOT signing key (offline) public key
-RWQM45Ps/jmIfrk8y6EICpcJ0WKrUCGCoVvJ1dPnGVTSwfEeXXcoXkqw
-ROOT_PUB_EOF
-if ! command -v usign >/dev/null 2>&1; then
-    logger -t glintd "self-update: usign missing on this firmware - skipping"
-    exit 0
-fi
-if ! usign -V -m "$TMP/release.pub" \
-        -p "$TMP/root.pub" \
-        -x "$TMP/release.pub.sig" >/dev/null 2>&1; then
-    logger -t glintd "self-update: release.pub does not chain to root - aborting (suspected key compromise)"
-    exit 0
-fi
-if ! usign -V -m "$TMP/glintd.tar.gz" \
-        -p "$TMP/release.pub" \
-        -x "$TMP/glintd.tar.gz.sig" >/dev/null 2>&1; then
-    logger -t glintd "self-update: tarball signature verification FAILED - aborting"
-    exit 0
-fi
-# Verify install.sh ITSELF before running it. Without this the
-# signed-tarball design is undermined: we'd be executing a freshly
-# downloaded, unauthenticated shell script as root and trusting it
-# to verify everything else. A compromised CDN/origin or a
-# mis-issued TLS cert could swap install.sh for a payload that
-# ignores the signature checks entirely. The script is signed with
-# the same release key as the tarball and chains to the embedded
-# offline root, so a forged install.sh fails here and we abort with
-# the previous version still installed and running.
-if ! usign -V -m "$TMP/install.sh" \
-        -p "$TMP/release.pub" \
-        -x "$TMP/install.sh.sig" >/dev/null 2>&1; then
-    logger -t glintd "self-update: install.sh signature verification FAILED - aborting (suspected MITM / CDN compromise)"
-    exit 0
-fi
+# Two-tier signature chain (see install.sh): the embedded offline root
+# key vouches for release.pub, that for the tarball.
+printf 'untrusted comment: glintd ROOT signing key\n%s\n' "$ROOT_KEY" > "$TMP/root.pub"
+usign -V -m "$TMP/release.pub" -p "$TMP/root.pub" -x "$TMP/release.pub.sig" >/dev/null 2>&1 \
+    || { say "release.pub does not chain to root - aborting (suspected key compromise)"; exit 0; }
+case " $REVOKED_KEYS " in
+    *" $(sed -n 2p "$TMP/release.pub") "*) say "release.pub has been revoked - aborting"; exit 0 ;;
+esac
+usign -V -m "$TMP/glintd.tar.gz" -p "$TMP/release.pub" -x "$TMP/glintd.tar.gz.sig" >/dev/null 2>&1 \
+    || { say "signature verification FAILED - aborting (suspected MITM / CDN compromise)"; exit 0; }
+mkdir "$TMP/src"
+tar -xzf "$TMP/glintd.tar.gz" -C "$TMP/src"
+# Signed, but is it the one that was announced, and not an older one?
+[ "$(version_in "$TMP/src")" = "$LATEST" ] \
+    || { say "the tarball is not version $LATEST - aborting"; exit 0; }
 
-# Stage the verified tarball + sig where install.sh's local-source
-# probe will find them, so it skips its own re-download path.
-rm -rf /tmp/glintd-bundle
-mkdir -p /tmp/glintd-bundle
-cp "$TMP/glintd.tar.gz" "$TMP/glintd.tar.gz.sig" /tmp/glintd-bundle/
-tar -xzf "$TMP/glintd.tar.gz" -C /tmp/glintd-bundle
-sh "$TMP/install.sh"
-logger -t glintd "self-update: installed $LATEST"
+# The installer out of the tarball: one that is served beside it is
+# signed too, but nothing tells how old it is.
+if GLINTD_SRC="$TMP/src" sh "$TMP/src/install.sh"; then
+    say "installed $LATEST"
+else
+    say "installing $LATEST failed - see /tmp/glintd-install.log"
+fi
 EOF
-chmod +x "$SELF_UPDATE"
+} | put "$SELF_UPDATE" 755
 
 # Cron entry: every day at 04:17 local time. Off-hour to avoid
 # colliding with the daemon's own midnight retention sweeps and
 # the kernel's NTP step at 04:00 on some firmwares.
-mkdir -p /etc/crontabs
-CRON_LINE="17 4 * * * $SELF_UPDATE >/dev/null 2>&1"
-if [ -f /etc/crontabs/root ]; then
-    grep -v 'glintd/self-update.sh' /etc/crontabs/root > /tmp/crontab.new \
-        || true
-    mv /tmp/crontab.new /etc/crontabs/root
+if [ "$AUTO_UPDATE" = 1 ]; then
+    mkdir -p /etc/crontabs
+    touch /etc/crontabs/root
+    grep -v 'glintd/self-update.sh' /etc/crontabs/root > "$WORK/crontab" || true
+    echo "17 4 * * * $SELF_UPDATE >/dev/null 2>&1" >> "$WORK/crontab"
+    if ! cmp -s "$WORK/crontab" /etc/crontabs/root; then
+        put /etc/crontabs/root 600 < "$WORK/crontab"
+        /etc/init.d/cron reload >/dev/null 2>&1 || \
+            /etc/init.d/cron restart >/dev/null 2>&1 || true
+    fi
+else
+    log "automatic updates are switched off - leaving them so"
 fi
-echo "$CRON_LINE" >> /etc/crontabs/root
-/etc/init.d/cron reload >/dev/null 2>&1 || \
-    /etc/init.d/cron restart >/dev/null 2>&1 || true
 
 # 7b. Survive firmware upgrades. GL.iNet's sysupgrade reads
 #     /lib/upgrade/keep.d/* BEFORE replacing the rootfs+overlay, to
@@ -518,17 +541,62 @@ echo "$CRON_LINE" >> /etc/crontabs/root
 #     "Keep settings" upgrade - so a post-upgrade reinstall (via the
 #     companion app's auto-reinstall, or this script run again) keeps
 #     the relay's TOFU identity and the metric history intact. The
+#     self-update script is kept for the same reason: the crontab line
+#     that calls it survives, so a router whose owner does not open the
+#     app gets the daemon back the next night. The
 #     keep.d file itself is wiped too, but it has already been read by
 #     the time that happens, so it does its job for the upgrade in
 #     progress and this installer re-creates it afterwards.
 mkdir -p /lib/upgrade/keep.d
-cat > /lib/upgrade/keep.d/glintd <<'EOF'
+put /lib/upgrade/keep.d/glintd 644 <<'EOF'
 /etc/glintd/router_id
 /etc/glintd/router_secret
 /etc/glintd/state.db
+/etc/glintd/self-update.sh
 EOF
 
-# 8. Enable + start.
+# 7c. The way out. The apps run it too.
+put "$GLINTD_HOME/uninstall.sh" 755 <<'EOF'
+#!/bin/sh
+# Removes glintd and everything it has put on this router. The Python
+# packages stay: something else may use them (`opkg remove` them if not).
+trap '' HUP PIPE
+/etc/init.d/glintd disable 2>/dev/null
+ubus call service delete '{"name":"glintd"}' >/dev/null 2>&1
+n=0
+while pgrep -f "^python3 /etc/glintd/daemon.py" >/dev/null && [ $n -lt 10 ]; do
+    sleep 1
+    n=$((n + 1))
+done
+# Nobody to alert from now on, or the relay will report this router as
+# offline.
+PYTHONPATH=/etc python3 -c 'from glintd.apns.relay_client import heartbeat
+heartbeat([])' >/dev/null 2>&1
+if [ -f /etc/crontabs/root ]; then
+    grep -v 'glintd/self-update.sh' /etc/crontabs/root > /etc/glintd/crontab
+    cat /etc/glintd/crontab > /etc/crontabs/root
+    /etc/init.d/cron reload >/dev/null 2>&1
+fi
+rm -f /etc/init.d/glintd /usr/libexec/rpcd/mudi.glintd \
+    /usr/share/rpcd/acl.d/glintd.json /lib/upgrade/keep.d/glintd \
+    /tmp/glintd.db /tmp/glintd.db-wal /tmp/glintd.db-shm /tmp/glintd-install.log
+rm -rf /tmp/glintd-bundle /tmp/glintd-bundle.tar.gz /var/run/glintd /etc/glintd
+/etc/init.d/rpcd reload >/dev/null 2>&1
+echo "glintd removed"
+EOF
+
+# 8. Out with the old version, in with the new.
+trap '' INT TERM    # not halfway from here on
+if [ -e "$GLINTD_HOME/version.py" ]; then
+    log "stopping previous glintd"
+    CHANGING=1
+fi
+stop_daemon
+for part in $PARTS; do
+    [ ! -e "$GLINTD_HOME/$part" ] || mv "$GLINTD_HOME/$part" "$OLD/"
+    mv "$NEW/glintd/$part" "$GLINTD_HOME/"
+done
+rm -rf "$GLINTD_HOME/__pycache__"
 "$INIT_SCRIPT" enable
 "$INIT_SCRIPT" start
 
@@ -543,9 +611,6 @@ EOF
 #     and the install failed its smoke test below with a perfectly
 #     healthy daemon running. Reported from the field on
 #     e5800-4.10.0_release5 and reproduced on the 4.10.0 test unit.
-if [ ! -x /etc/init.d/rpcd ]; then
-    die "rpcd is not installed on this firmware - Glint needs it to publish 'mudi.glintd' on ubus. Run \`opkg update && opkg install rpcd\` on the router, then re-run this installer."
-fi
 if ! /etc/init.d/rpcd enabled 2>/dev/null; then
     log "rpcd was not enabled at boot - enabling it"
     /etc/init.d/rpcd enable >>"$LOG" 2>&1 \
@@ -559,18 +624,40 @@ else
         || log "WARNING: /etc/init.d/rpcd start failed - see 'logread | grep rpcd'"
 fi
 
-# 9. Smoke test - give the daemon up to 10 s to come up, then
-#    verify ubus answers `ping`. busybox `sleep` on some boards
-#    (GL-BE3600 / Slate 7 shipping firmware) doesn't accept
-#    fractional arguments, so we poll once a second for 10 s.
+# 9. Smoke test. ubus answers `ping` from the database, without the
+#    daemon. So ask for both, and that the daemon has been through its
+#    first round, which can take a while without internet. After a crash
+#    procd starts it again only 30 s later. busybox `sleep` on some
+#    boards (GL-BE3600 / Slate 7 shipping firmware) doesn't accept
+#    fractional arguments.
 i=0
-while [ $i -lt 10 ]; do
-    if ubus call mudi.glintd ping >/dev/null 2>&1; then
-        log "ubus call mudi.glintd ping → OK"
-        log ""
-        log "✓ glintd installed. Open Glint → Settings → Router daemon"
-        log "  to confirm pairing and history backfill."
-        exit 0
+steady=0
+gone=0
+pid=""
+while [ $i -lt 90 ] && [ $gone -lt 10 ]; do
+    now=$(daemon_pid)
+    if [ -z "$now" ]; then
+        gone=$((gone + 1))
+        steady=0
+    elif [ "$now" = "$pid" ]; then
+        gone=0
+        steady=$((steady + 1))
+    else
+        steady=0
+    fi
+    pid="$now"
+    if [ "$steady" -ge 60 ] \
+       || { [ "$steady" -ge 3 ] && [ "$(cat "$READY" 2>/dev/null)" = "$pid" ]; }; then
+        CHANGING=""     # it runs, whatever ubus says
+        if ubus call mudi.glintd ping >/dev/null 2>&1; then
+            log "ubus call mudi.glintd ping → OK"
+            log ""
+            log "✓ glintd installed. Open Glint → Settings → Router daemon"
+            log "  to confirm pairing and history backfill."
+            exit 0
+        fi
+        [ -n "${answer_by:-}" ] || answer_by=$((i + 20))
+        [ $i -lt $answer_by ] || break
     fi
     sleep 1
     i=$((i + 1))
@@ -595,10 +682,15 @@ done
     logread 2>/dev/null | grep -iE 'glintd|rpcd' | tail -30 || true
 } >>"$LOG" 2>&1 || true
 
+if [ -n "$CHANGING" ]; then
+    die "the new daemon does not keep running - going back to the version before it. See $LOG."
+elif [ "$steady" -lt 3 ]; then
+    die "the daemon does not keep running - see $LOG and 'logread | grep glintd'"
+fi
 if ! rpcd_running; then
     die "rpcd won't stay running on this firmware, so 'mudi.glintd' can't be published on ubus - the daemon itself may be fine. Try \`/etc/init.d/rpcd enable && /etc/init.d/rpcd start\`, check \`logread | grep rpcd\`, then re-run this installer. Details in $LOG."
 fi
 if "$GLINTD_HOME/glintd-rpc.sh" ping >/dev/null 2>&1; then
     die "the daemon answers directly but rpcd didn't publish 'mudi.glintd' on ubus. Check \`logread | grep rpcd\` and that /usr/libexec/rpcd/mudi.glintd is executable. Details in $LOG."
 fi
-die "daemon didn't answer ubus ping within 10s - see $LOG and 'logread | grep glintd'"
+die "daemon didn't answer ubus ping - see $LOG and 'logread | grep glintd'"

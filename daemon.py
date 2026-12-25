@@ -7,8 +7,9 @@ Lifecycle:
        is consulted, modules that say "no" are dropped silently.
     3. Schedule each collector at its declared INTERVAL_SEC.
     4. Run the rollup task every 60 s.
-    5. Run the ubus RPC server (in the same process - single-thread
-       scheduler is enough for our load).
+
+Requests of the app do not come here: each is a process of its own that
+reads the same database, see rpc/server.py.
 
 We deliberately don't fork. procd already restarts us on crash;
 self-supervision would just hide bugs.
@@ -17,9 +18,9 @@ from __future__ import annotations
 import os
 import signal
 import sqlite3
+import stat
 import sys
 import time
-import json
 from pathlib import Path
 
 # Make `from glintd.x` imports work whether we're running from
@@ -30,31 +31,25 @@ if str(HERE.parent) not in sys.path:
 
 from glintd.capabilities import detect, Capabilities
 from glintd.collectors import discover
-from glintd.storage.store import Store
-from glintd.rpc.server import RpcServer
+from glintd.storage.store import DB_PATH, SNAPSHOT_PATH, Store, restore
+from glintd.apns.recipients import phones
 from glintd.apns.thresholds import ThresholdEngine
 from glintd.apns.liveactivity import LiveActivityUpdater
 from glintd.apns.snapshot_pusher import SnapshotPusher
 from glintd.apns.relay_client import heartbeat as relay_heartbeat
 
-DEFAULT_DB    = "/tmp/glintd.db"
-SNAPSHOT_PATH = "/etc/glintd/state.db"
+DEFAULT_DB    = DB_PATH
+# Where 1.1.5 and older had it.
+OLD_DB        = "/tmp/glintd.db"
+READY_PATH    = os.path.join(os.path.dirname(DB_PATH), "ready")
 SCHEMA_PATH   = str(HERE / "storage" / "schema.sql")
 ROLL_INTERVAL = 60
 SNAPSHOT_INTERVAL = 30 * 60   # 30 min - survives reboots
 # Prune push tokens that haven't been re-registered in this long.
-# The iOS / macOS app re-registers on every launch (the OS hands
-# its current APNs token back through
-# `application:didRegisterForRemoteNotificationsWithDeviceToken:`),
-# so a token absent from a register call for two weeks means
-# either the user moved their device off this router profile,
-# uninstalled the app, or APNs rotated the token already. Either
-# way pushing to it is wasted - and worse, accumulates "zombie"
-# tokens that the relay forwards to APNs and gets 410'd on every
-# event, eating push budget without reaching a real device.
-# Live-Activity push-to-start tokens age the same way (only
-# refreshed on a fresh Activity registration), so the same
-# window applies; they just renew through a different RPC.
+# The apps re-register on every launch, so a token absent from a
+# register call for two weeks means the user moved their device off this
+# router profile, uninstalled the app, or the token was rotated. Either
+# way pushing to it is wasted.
 TOKEN_TTL_S       = 14 * 86400
 TOKEN_PRUNE_EVERY = 3600       # check once an hour - cheap query
 # Heartbeat to the relay's watchdog. 120 s cadence pairs with the
@@ -64,25 +59,29 @@ TOKEN_PRUNE_EVERY = 3600       # check once an hour - cheap query
 # alert that phone about a router that is up. An empty list tells it
 # there is nobody left to alert.
 HEARTBEAT_EVERY = 120
+# After one that failed: alerts wait for the relay, and once the router
+# has been offline for longer the relay waits for us. Twice as long each
+# time, up to the above: every try holds the collectors up.
+HEARTBEAT_RETRY = 30
+# A clock that jumps by more than this was wrong. Most of these routers
+# have no battery for it and start with the time of the last shutdown.
+CLOCK_STEP_S = 10
 
 
 class Daemon:
     def __init__(self):
         self.caps: Capabilities = detect()
-        # /tmp is empty after a reboot. If the database is still there,
-        # only the daemon was restarted: it is newer than the snapshot
-        # and holds the phones registered for alerts.
-        rebooted = not os.path.exists(DEFAULT_DB)
+        self._move_old_db()
+        if restore(DEFAULT_DB, SNAPSHOT_PATH, SCHEMA_PATH):
+            print(f"[glintd] restored snapshot from {SNAPSHOT_PATH}",
+                  flush=True)
         self.store = Store(DEFAULT_DB, SCHEMA_PATH)
-        # Restore snapshot first - if we set meta before this, the
-        # restore copies the old snapshot's DB on top and the
-        # caps row vanishes. Order matters.
-        if rebooted:
-            self._restore_snapshot_if_any()
         self.store.set_meta("capabilities", self.caps.to_json())
         # Daemon boot timestamp - read by ping.py to compute
         # uptime (the CLI is a fresh process per call, so it
         # can't measure its own runtime).
+        self._started = time.monotonic()
+        self._clock = time.time() - self._started
         self.store.set_meta("boot_ts", str(int(time.time())))
         self.collectors = self._active_collectors()
         self.next_due: dict[str, float] = {
@@ -92,21 +91,23 @@ class Daemon:
         self.had_samples: dict[str, bool] = {}
         self.next_roll = 0.0
         self.next_snapshot = time.monotonic() + SNAPSHOT_INTERVAL
-        # First prune fires immediately (catches accumulated stale
-        # rows on daemon restart), then on TOKEN_PRUNE_EVERY.
-        self.next_token_prune = 0.0
+        # Not at once: while the router was off for some weeks no phone
+        # could register, and the clock may still be wrong.
+        self.next_token_prune = time.monotonic() + TOKEN_PRUNE_EVERY
         # First heartbeat fires immediately so a daemon restart
         # clears any stale "offline" state on the relay before the
         # user notices.
         self.next_heartbeat_tick = 0.0
+        self._relay_ok: bool | None = None
+        self._heartbeat_retry = HEARTBEAT_RETRY
+        # The phones as of the last snapshot; see _tick.
+        self._saved_phones = self._phones()
         # Threshold engine - runs after each tick so push events
         # see the just-written hot rows. No-op until any push
         # tokens are registered.
         self.thresholds = ThresholdEngine()
         self.next_thresholds = 0.0
-        # Live Activity content-state push. Self-paced
-        # via its own min-interval guard; tick() checks every
-        # second and the updater no-ops until 60 s has elapsed.
+        # Live Activity content-state push, self-paced.
         self.live_activity = LiveActivityUpdater()
         # Widget-snapshot push (background channel). Cadence is
         # adaptive: 5 min on charging, 15 min on battery, payload
@@ -115,7 +116,6 @@ class Daemon:
         # field semantics. Self-paced; tick every loop is fine.
         self.snapshot_pusher = SnapshotPusher(self.live_activity)
         self.running = True
-        self.rpc = RpcServer(self.store, self.caps)
 
     def _active_collectors(self) -> list:
         """Filter `discover()` output by each module's `requires(caps)`.
@@ -140,7 +140,7 @@ class Daemon:
         return out
 
     def _wal_inode(self) -> int | None:
-        """Inode of the current `/tmp/glintd.db-wal`, or None when
+        """Inode of the current `glintd.db-wal`, or None when
         absent. Used to detect file rotation while we hold an open
         fd."""
         try:
@@ -170,7 +170,7 @@ class Daemon:
         We've seen the daemon's writer connection silently lose
         write visibility - collectors log success, write_hot
         returns clean, but RPC reads (and CLI sqlite3) see stale
-        data. Two known triggers: tmpfs unlinks /tmp/glintd.db-wal
+        data. Two known triggers: tmpfs unlinks glintd.db-wal
         while we hold an open fd, and (more rarely) a sqlite
         auto-checkpoint that leaves the connection in a state where
         subsequent writes don't land in the main DB.
@@ -227,75 +227,43 @@ class Daemon:
             pass
         self.store = Store(DEFAULT_DB, SCHEMA_PATH)
         self.store.set_meta("capabilities", self.caps.to_json())
-        self.rpc.store = self.store
         self._next_heartbeat = 0.0
         self._known_wal_inode = self._wal_inode()
 
-    def _restore_snapshot_if_any(self):
-        """If a previous run flushed a snapshot to overlay, copy it
-        over our fresh tmpfs DB so we keep continuity across
-        reboots. Best-effort: missing / corrupt snapshot just
-        starts the day from zero.
-
-        push_tokens is intentionally CLEARED after restore. Reason:
-        snapshot can hold push-token rows with stale `environment`
-        values from earlier daemon builds (the env column was
-        added retroactively, and devices whose iOS app registered
-        before the embedded-mobileprovision detection landed have
-        a wrong env stored). Carrying those forward across a
-        router reboot causes the first round of post-boot threshold
-        pushes (router.booted, widget.snapshot) to fire to a token
-        bound to one APNs environment but routed through the other,
-        which APNs answers with BadDeviceToken and the daemon
-        prunes the row anyway. The app's foreground reconnect
-        re-registers each token with the current correct env
-        within ~10 s, so the only thing we lose by clearing here
-        is the router.booted push to phones that were already
-        backgrounded when the reboot happened - an acceptable
-        trade vs the slow-recovery cycle.
-        """
-        if not os.path.isfile(SNAPSHOT_PATH):
-            return
+    def _move_old_db(self) -> None:
+        """Keep the history over the update from a version that had its
+        database in /tmp. Only a file that is root's own: anybody can
+        put one there."""
         try:
-            import shutil
-            # Already opened our DB; close, copy, reopen.
-            self.store.conn.close()
-            shutil.copyfile(SNAPSHOT_PATH, DEFAULT_DB)
-            self.store = Store(DEFAULT_DB, SCHEMA_PATH)
-            print(f"[glintd] restored snapshot from {SNAPSHOT_PATH}",
-                  flush=True)
-            # Clear push_tokens. The hot-sample history we DO want
-            # (24-hour ring) survives; only the auth/identity rows
-            # are dropped.
+            old = os.lstat(OLD_DB)
+        except OSError:
+            return
+        ours = stat.S_ISREG(old.st_mode) and old.st_uid == os.geteuid()
+        if ours:
+            os.makedirs(os.path.dirname(DEFAULT_DB), mode=0o700,
+                        exist_ok=True)
+            self._remove_db(DEFAULT_DB)
+        for suffix in ("", "-wal"):
             try:
-                cur = self.store.conn.execute(
-                    "DELETE FROM push_tokens")
-                if cur.rowcount > 0:
-                    print(f"[glintd] cleared {cur.rowcount} stale "
-                          f"push_tokens after snapshot restore "
-                          f"(app will re-register on next foreground)",
-                          flush=True)
-            except Exception as e:
-                # Schema mismatch on very old snapshots - log and
-                # continue. The token rows will heal on register
-                # anyway via INSERT OR REPLACE.
-                print(f"[glintd] couldn't clear push_tokens: {e}",
-                      flush=True)
-        except (OSError, sqlite3.Error) as e:
-            print(f"[glintd] snapshot restore failed: {e}",
-                  flush=True)
-            # Nuke the partial DB and start fresh - better than
-            # a half-restored state lying around.
-            try:
-                os.remove(DEFAULT_DB)
+                if ours and os.lstat(OLD_DB + suffix).st_uid == old.st_uid:
+                    os.rename(OLD_DB + suffix, DEFAULT_DB + suffix)
             except OSError:
                 pass
-            self.store = Store(DEFAULT_DB, SCHEMA_PATH)
+        self._remove_db(OLD_DB)
+
+    @staticmethod
+    def _remove_db(path: str) -> None:
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.remove(path + suffix)
+            except OSError:
+                pass
 
     def _flush_snapshot(self):
         """Copy the live DB to flash, for the next boot."""
         try:
             os.makedirs(os.path.dirname(SNAPSHOT_PATH), exist_ok=True)
+            self._saved_phones = self._phones()
             self.store.save_copy(SNAPSHOT_PATH)
         except (OSError, sqlite3.Error) as e:
             print(f"[glintd] snapshot flush failed: {e}", flush=True)
@@ -303,6 +271,10 @@ class Daemon:
     def _tick(self) -> None:
         """One scheduler tick. Runs collectors that have come due,
         the rollup at its interval, and the snapshot at its."""
+        try:
+            self._watch_clock()
+        except Exception as e:
+            print(f"[glintd] setting the clock failed: {e}", flush=True)
         now_mono = time.monotonic()
         self._check_wal_inode_drift()
         self._guard_wal()
@@ -354,14 +326,7 @@ class Daemon:
         if now_mono >= self.next_snapshot:
             self.next_snapshot = now_mono + SNAPSHOT_INTERVAL
             self._flush_snapshot()
-        # Prune push tokens older than TOKEN_TTL_S. Every fresh
-        # `register_device_token` RPC call refreshes a row's
-        # `registered` timestamp, so anything older means no
-        # device announced ownership recently - APNs has almost
-        # certainly invalidated it. Keeping it would hand the
-        # relay a doomed delivery on every event-fire and
-        # accumulate 410s on its budget. Cheap query (single
-        # indexed column), one-line side effect.
+        # See TOKEN_TTL_S.
         if now_mono >= self.next_token_prune:
             self.next_token_prune = now_mono + TOKEN_PRUNE_EVERY
             try:
@@ -384,7 +349,15 @@ class Daemon:
             self.next_thresholds = now_mono + 30
             try:
                 self.thresholds.evaluate(
-                    self.store, self.caps, self._registered_tokens())
+                    self.store, self.caps, phones(self.store))
+                # A phone added or removed must be so after a power cut
+                # too, not only after the next regular snapshot.
+                if self._phones() != self._saved_phones:
+                    self._flush_snapshot()
+                if self.thresholds.has_waiting:
+                    self.next_heartbeat_tick = min(
+                        self.next_heartbeat_tick,
+                        now_mono + self._heartbeat_retry)
             except Exception as e:
                 print(f"[glintd] thresholds failed: {e}", flush=True)
         # Heartbeat to the relay watchdog. Bundles the full token
@@ -394,11 +367,15 @@ class Daemon:
         if now_mono >= self.next_heartbeat_tick:
             self.next_heartbeat_tick = now_mono + HEARTBEAT_EVERY
             try:
-                self._send_heartbeat()
+                if self._send_heartbeat():
+                    self._heartbeat_retry = HEARTBEAT_RETRY
+                    self.thresholds.send_waiting()
+                else:
+                    self.next_heartbeat_tick = now_mono + self._heartbeat_retry
+                    self._heartbeat_retry = min(self._heartbeat_retry * 2,
+                                                HEARTBEAT_EVERY)
             except Exception as e:
                 print(f"[glintd] heartbeat failed: {e}", flush=True)
-        # Live Activity content-state updater. Self-rate-limits
-        # to 60 s so we can call every tick without thinking.
         try:
             self.live_activity.tick(self.store, self.caps)
         except Exception as e:
@@ -414,89 +391,70 @@ class Daemon:
             print(f"[glintd] snapshot push tick failed: {e}",
                   flush=True)
 
-    def _registered_tokens(self) -> list[dict]:
-        """Pull the current push-token roster. Empty list when no
-        client has paired - most installs, since pairing is opt-in
-        per-device. Each row includes `disabled_events` (set of
-        event ids the user has muted) so the threshold engine can
-        skip the token for those events."""
-        # CRITICAL: include `environment` in the SELECT. Without it,
-        # the threshold engine's cohort builder falls through to its
-        # `t.get("environment", "production")` default for every
-        # token, sending sandbox-bound dev tokens to api.push.apple.
-        # com (production) and getting BadDeviceToken back on every
-        # event. The relay-side prune feedback then deletes the row,
-        # iOS app re-registers (correctly, with env=development),
-        # and the cycle restarts forever. Spent multiple hours
-        # debugging the iOS env-detection layer before realising
-        # the daemon's reader query never asked for the column at
-        # all - the env was stored fine, just never read here.
-        cur = self.store.conn.execute(
-            "SELECT token, platform, bundle_id, "
-            "COALESCE(environment, 'production') AS environment, "
-            "disabled_events "
-            "FROM push_tokens")
-        out: list[dict] = []
-        for r in cur:
-            csv = r["disabled_events"] or ""
-            disabled = {e.strip() for e in csv.split(",") if e.strip()}
-            out.append({
-                "token": r["token"],
-                "platform": r["platform"],
-                "bundle_id": r["bundle_id"],
-                "environment": r["environment"],
-                "disabled_events": disabled,
-            })
-        return out
+    def _watch_clock(self) -> None:
+        now_mono = time.monotonic()
+        clock = time.time() - now_mono
+        step = clock - self._clock
+        if abs(step) < CLOCK_STEP_S:
+            self._clock = clock
+            return
+        now = int(time.time())
+        # The last hour at most, and nothing from before this start: what
+        # an earlier run wrote had the right time.
+        up = now_mono - self._started
+        since = int(now - step - min(3600, up))
+        print(f"[glintd] the clock moved by {round(step)} s", flush=True)
+        self.store.shift_clock(since, int(now - step - up), round(step), now)
+        self.store.set_meta("boot_ts", str(int(now - up)))
+        self.thresholds.clock_moved(round(step), now)
+        self._clock = clock
 
-    def _send_heartbeat(self) -> None:
-        if not relay_heartbeat(self._heartbeat_roster()):
-            # Single-line log; the relay is allowed to be
-            # unreachable (CT down, Cloudflare blip, router on a
-            # metered link) and we should not spam the journal on
-            # extended outages.
-            print("[glintd] heartbeat: relay unreachable", flush=True)
+    def _phones(self) -> set[tuple]:
+        """What the snapshot has to have of the registered phones."""
+        return {tuple(r) for r in self.store.conn.execute(
+            "SELECT token, environment, disabled_events FROM push_tokens")}
+
+    def _send_heartbeat(self) -> bool:
+        ok = relay_heartbeat(self._heartbeat_roster())
+        # The relay is allowed to be unreachable (Cloudflare blip, router
+        # on a metered link): only changes are logged.
+        if ok != self._relay_ok and (self._relay_ok is not None or not ok):
+            print(f"[glintd] relay {'reached again' if ok else 'unreachable'}",
+                  flush=True)
+        self._relay_ok = ok
+        return ok
 
     def _heartbeat_roster(self) -> list[dict]:
-        """Roster blob sent with each heartbeat. The relay caches
-        this verbatim per router so the watchdog can fan out an
-        offline alert without us being reachable. One entry per
-        push token with the cohort fields (platform, bundle_id,
-        environment) the relay needs to group + the muted CSV so
-        the relay can honour per-token event mutes.
-        """
-        cur = self.store.conn.execute(
-            "SELECT token, platform, bundle_id, "
-            "COALESCE(environment, 'production') AS environment, "
-            "disabled_events "
-            "FROM push_tokens")
-        out: list[dict] = []
-        for r in cur:
-            out.append({
-                "token":       r["token"],
-                "platform":    r["platform"],
-                "bundle_id":   r["bundle_id"],
-                "environment": r["environment"],
-                "muted":       r["disabled_events"] or "",
-            })
-        return out
+        """Roster blob sent with each heartbeat. The relay keeps it per
+        router so the watchdog can send an offline alert without us being
+        reachable: one entry per phone, with what the relay needs to
+        route it and what is muted there."""
+        return [{"token":       p["token"],
+                 "platform":    p["platform"],
+                 "bundle_id":   p["bundle_id"],
+                 "environment": p["environment"],
+                 "muted":       ",".join(sorted(p["disabled_events"]))}
+                for p in phones(self.store)]
 
     def run(self) -> None:
         signal.signal(signal.SIGTERM, self._stop)
         signal.signal(signal.SIGINT, self._stop)
-        # Start the RPC server in a background thread; it shares
-        # the same Store instance and reads only - no locking
-        # beyond sqlite's own.
-        self.rpc.start()
         print(f"[glintd] running (model={self.caps.model!r}, "
               f"firmware={self.caps.firmware_version!r})", flush=True)
+        self._tick()
+        # The installer waits for this: a version that does not get so far
+        # makes room for the one before it.
+        try:
+            with open(READY_PATH, "w") as f:
+                f.write(str(os.getpid()))
+        except OSError as e:
+            print(f"[glintd] {READY_PATH}: {e}", flush=True)
         while self.running:
-            self._tick()
             time.sleep(1.0)
+            self._tick()
         # Shutdown - final snapshot so a clean stop preserves the
         # whole 24 h ring.
         self._flush_snapshot()
-        self.rpc.stop()
         print("[glintd] stopped", flush=True)
 
     def _stop(self, *_):

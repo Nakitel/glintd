@@ -22,101 +22,92 @@ We update every 60 s while at least one LA token is registered.
 The widget extension's lock-screen UI uses `Text(date:.relative)`
 for the timestamp, so the user sees a ticking "12 sec ago" between
 our discrete updates without us having to push faster.
+
+iOS gives an app a budget of urgent updates. Most of ours only bring
+fresh numbers and are not urgent: the relay sends `la.refresh` with low
+priority, and iOS delivers it when that costs little. `la.update` is
+delivered at once. It is for a change one wants to see, and for every
+fourth minute, before the phone calls the numbers stale.
 """
 from __future__ import annotations
 import json
 import os
 import subprocess
 import time
-from glintd.apns.recipients import cohorts as token_cohorts
+from glintd.apns.recipients import cohorts as token_cohorts, forget
 from glintd.apns.relay_client import push as relay_push, router_id
-from glintd.apns.thresholds import _wan_label
-from glintd.collectors import pings
-from glintd.collectors.internet import _default_route_dev
+from glintd.collectors import pings, uplink
 from glintd.collectors.signal import cells, selected_slot
+from glintd.collectors.tunnels import parse as parse_peers
+
+
+STALE_AFTER_S = 5 * 60
 
 
 class LiveActivityUpdater:
-    """Compares newest hot rows against the last successful push
-    timestamp. Skips when nothing's changed beyond a clock tick;
-    Apple's Live Activity push budget (≤ 120/h on average) is
-    already aligned with our 60 s cadence."""
+    """One push a minute to all Live Activities of this router."""
+
+    MIN_INTERVAL_S = 60
+    URGENT_EVERY_S = 4 * 60 - 5
 
     def __init__(self):
-        # Last unix-time we sent any LA push. Drives the rate
-        # limit; we don't yet pace per-token because a single
+        # Monotonic: the clock is set some time after the boot. A single
         # router fans out to one user's devices, all at once.
-        self.last_push_at: float = 0.0
-        self.min_interval_s: float = 60.0
+        self.next_push: float = 0.0
+        self.next_urgent: float = 0.0
+        self._shown: tuple | None = None
         # {(tunnel, server): (asked at, answer)}
         self._public_ip: dict = {}
 
     def tick(self, store, caps) -> None:
-        now = time.time()
-        if now - self.last_push_at < self.min_interval_s:
+        now = time.monotonic()
+        if now < self.next_push:
             return
         cohorts = token_cohorts(store, ("ios.liveactivity",))
         if not cohorts:
             return
+        # Before the attempt and whatever comes of it: a relay that
+        # fails must not be asked every second.
+        self.next_push = now + self.MIN_INTERVAL_S
 
-        content_state = self._content_state(store, caps)
+        state = self._content_state(store, caps)
         # What the devices behind the router get while their internet
         # goes through a tunnel; `firstPingMs` is the direct way.
-        via = content_state.get("exitTunnel")
-        content_state["tunnelPingMs"] = pings.through(via) if via else None
+        via = state.get("exitTunnel")
+        state["tunnelPingMs"] = pings.through(via) if via else None
+        shown = tuple(state.get(k) for k in (
+            "status", "wanKind", "uplinkKind", "exitTunnel", "activeTunnel",
+            "batteryCharging"))
+        urgent = shown != self._shown or now >= self.next_urgent
+        stamp = int(time.time())
         payload = {
             "aps": {
-                "timestamp": int(now),
+                "timestamp": stamp,
                 "event": "update",
-                "content-state": content_state,
+                "content-state": state,
                 # A router without internet cannot say so: its next
                 # update simply does not come. Five missed ones and
                 # the phone stops showing the last numbers as current.
-                "stale-date": int(now + 5 * 60),
+                "stale-date": stamp + STALE_AFTER_S,
             },
         }
-        # Advance the rate-limit anchor BEFORE the push attempt
-        # rather than only on success. Anchoring on success only
-        # would turn a transient relay failure (429, 5xx, network
-        # blip) into a per-tick retry loop, accumulating 429s
-        # until the relay rate-limits the token outright.
-        # Anchoring up-front holds the ~60 s cadence regardless
-        # of outcome; the widget's lock-screen UI uses
-        # Text(date:.relative) so a missed cycle just shows
-        # "1m 5s ago" instead of "12s ago", which is the correct
-        # degraded behaviour.
-        self.last_push_at = now
-        invalid: list[str] = []
+        delivered = False
         for (plat, bid, env), tokens in cohorts.items():
-            _ok, dead = relay_push(
+            ok, dead = relay_push(
                 tokens=tokens,
                 platform=plat,
                 bundle_id=bid,
-                event="la.update",
+                event="la.update" if urgent else "la.refresh",
                 payload=payload,
                 environment=env,
             )
-            invalid.extend(dead)
-        if invalid:
-            # APNs-feedback prune. Live Activity push-update tokens
-            # die naturally - Apple's window is 8 hours per Activity,
-            # after that the token is 410'd. Without this prune the
-            # daemon re-pushes to corpses every minute and never
-            # converges; with it, a dead token is gone the very
-            # next la.update tick (typically within 60 s of the
-            # Activity ending or the user dismissing the lock-screen
-            # widget).
-            try:
-                placeholders = ",".join("?" for _ in invalid)
-                store.conn.execute(
-                    f"DELETE FROM push_tokens WHERE token IN "
-                    f"({placeholders})",
-                    invalid)
-                print(f"[glintd] pruned {len(invalid)} APNs-rejected "
-                      f"LA token(s)", flush=True)
-            except Exception as e:
-                print(f"[glintd] LA-feedback prune failed: {e}",
-                      flush=True)
+            delivered = delivered or bool(ok)
+            # The token of an activity dies with it, 8 hours after the
+            # start at the latest.
+            forget(store, dead, "a Live Activity update")
+        if urgent and delivered:
+            self._shown = shown
+            self.next_urgent = now + self.URGENT_EVERY_S
 
     def _content_state(self, store, caps) -> dict:
         """Build the dict that the widget extension's
@@ -140,23 +131,22 @@ class LiveActivityUpdater:
         status = "healthy" if self._any_ping_alive(store) else "degraded"
         ping_ms = self._ping_ms(store)
 
-        dev = _default_route_dev()
-        uplink = _wan_label(dev) if dev else None
+        dev = uplink.default_route_dev()
+        kind = uplink.kind(dev) if dev else ""
         # The SIM in use: the connected one, else the one it is set to.
         slots = cells() if caps.has_modem else {}
         sim = next((n for n, c in slots.items() if c["online"]), None)
         if sim is None and slots:
             sim = selected_slot()
-        cell = slots.get(sim, {}) if uplink == "cellular" else {}
+        cell = slots.get(sim, {}) if kind == "cellular" else {}
         # What the app calls the link, and the widgets' two names for it.
         link, wan_kind, uplink_kind = {
             "cellular": (cell.get("tech") or "mobile data", "cellular",
                          f"sim{sim}" if sim else "cellular"),
             "ethernet": ("Ethernet", "ethernet", "ethernet"),
-            "Wi-Fi repeater": ("Wi-Fi", "wifi", "wifi-repeater"),
-            "Wi-Fi": ("Wi-Fi", "wifi", "wifi-repeater"),
+            "wifi": ("Wi-Fi", "wifi", "wifi-repeater"),
             "tethering": ("tethering", "tethering", "tethering"),
-        }.get(uplink, (None, "-", None))
+        }.get(kind, (None, "-", None))
 
         # Throughput - daemon stores cumulative byte counters;
         # we synthesise a Mbps from the last two samples on the
@@ -188,7 +178,7 @@ class LiveActivityUpdater:
 
         return {
             "status":          status,
-            "routerModel":     self._friendly_model(caps.model),
+            "routerModel":     friendly_model(caps.model),
             "capturedAt":      int(time.time()),
             "firstPingMs":     ping_ms,
             "signalRSRPdBm":   int(cell["rsrp"])
@@ -301,7 +291,7 @@ class LiveActivityUpdater:
     def _battery_left(self, store, caps, pct: float) -> str | None:
         """Time until empty at the draw of the last minutes. Only for
         the model whose battery capacity is known."""
-        if self._friendly_model(caps.model) != "Mudi 7":
+        if friendly_model(caps.model) != "Mudi 7":
             return None
         draw = sorted(abs(r["value"]) * 1000 for r in store.conn.execute(
             "SELECT value FROM samples_hot "
@@ -342,8 +332,8 @@ class LiveActivityUpdater:
         """(address, "City, Region, UA · Carrier", "UA") of the direct
         exit, or of `tunnel`'s. `peer` is the server it is connected
         to: another one can be in another country."""
-        key, now = (tunnel, peer), time.time()
-        asked_at, answer = self._public_ip.get(key, (0.0, None))
+        key, now = (tunnel, peer), time.monotonic()
+        asked_at, answer = self._public_ip.get(key, (-1e9, None))
         if now - asked_at < (self._PUBLIC_IP_TTL_S if answer
                              else self._PUBLIC_IP_RETRY_S):
             return answer or (None, None, None)
@@ -385,12 +375,9 @@ class LiveActivityUpdater:
         rc, out = self._run(["wg", "show", "all", "dump"], 1.0)
         up: dict[str, str] = {}
         now = int(time.time())
-        for line in out.splitlines() if rc == 0 else ():
-            # Interface lines have 5 columns, peers 9.
-            cols = line.split("\t")
-            if len(cols) >= 9 and cols[5].isdigit() \
-                    and 0 < int(cols[5]) and now - int(cols[5]) < 180:
-                up.setdefault(cols[0], cols[3])
+        for p in parse_peers(out) if rc == 0 else ():
+            if p["handshake"] and now - p["handshake"] < 180:
+                up.setdefault(p["interface"], p["endpoint"])
         return up
 
     def route_key(self, store) -> tuple:
@@ -400,7 +387,7 @@ class LiveActivityUpdater:
             "SELECT value FROM samples_hot WHERE metric = 'internet.kind' "
             "ORDER BY ts DESC LIMIT 1").fetchone()
         up = self._tunnels_up()
-        _, via = self._tunnel_routes(up, _default_route_dev())
+        _, via = self._tunnel_routes(up, uplink.default_route_dev())
         return (row["value"] if row else None, via, up.get(via or ""))
 
     def _tunnel_routes(self, up: dict[str, str], dev: str
@@ -413,20 +400,10 @@ class LiveActivityUpdater:
             return {}, dev          # older firmware: the main route
         if not up:
             return {}, None
-        _, uci = self._run(["uci", "show", "route_policy"], 2.0)
-        rules: dict[str, dict[str, str]] = {}
-        is_on = True
-        for line in uci.splitlines():
-            key, _, value = line.partition("=")
-            value = value.strip("'")
-            if key == "route_policy.global.enabled":
-                is_on = value != "0"
-            elif key.startswith("route_policy.@rule[") and "]." in key:
-                section, _, option = key.partition("].")
-                rules.setdefault(section, {})[option] = value
-        names = {r["via"]: r["name"] for r in rules.values()
+        is_on, rules = self.route_rules()
+        names = {r["via"]: r["name"] for r in rules
                  if r.get("via") and r.get("name")}
-        wanted = [r["via"] for r in rules.values()
+        wanted = [r["via"] for r in rules
                   if is_on and r.get("enabled") == "1"
                   and r.get("via") in up and not r.get("to")]
         if wanted:
@@ -439,6 +416,27 @@ class LiveActivityUpdater:
                     return names, iface
         return names, None
 
+    def kill_switch(self, tunnel: str) -> bool:
+        """Whether the router blocks the internet when `tunnel` drops."""
+        return any(r.get("via") == tunnel and r.get("enabled") == "1"
+                   and r.get("killswitch") == "1"
+                   for r in self.route_rules()[1])
+
+    def route_rules(self) -> tuple[bool, list[dict[str, str]]]:
+        """The VPN page's master switch and its rules."""
+        _, uci = self._run(["uci", "show", "route_policy"], 2.0)
+        rules: dict[str, dict[str, str]] = {}
+        is_on = True
+        for line in uci.splitlines():
+            key, _, value = line.partition("=")
+            value = value.strip("'")
+            if key == "route_policy.global.enabled":
+                is_on = value != "0"
+            elif key.startswith("route_policy.@rule[") and "]." in key:
+                section, _, option = key.partition("].")
+                rules.setdefault(section, {})[option] = value
+        return is_on, list(rules.values())
+
     @staticmethod
     def _run(cmd: list[str], timeout: float) -> tuple[int, str]:
         try:
@@ -449,42 +447,33 @@ class LiveActivityUpdater:
         except (OSError, subprocess.TimeoutExpired):
             return 1, ""
 
-    # Mapping of GL.iNet SoC/SKU strings → human-readable router
-    # name. The kernel's `/tmp/sysinfo/model` is verbose ("GL.iNet
-    # E5800, Qualcomm Technologies, Inc. SDXPINN IDP MBB") and
-    # gets line-wrapped on the lock screen; the lookup table
-    # keeps the LA tile compact. Keys are case-folded substrings
-    # so we match on bits like "E5800" without being picky about
-    # the surrounding text. Add new rows here as we verify them.
-    _MODEL_FRIENDLY = (
-        ("e5800",      "Mudi 7"),
-        ("e750v2",     "Mudi V2"),
-        ("e750",       "Mudi"),
-        ("x3000",      "Spitz AX"),
-        ("xe3000",     "Puli AX"),
-        ("be9300",     "Flint 3"),
-        ("be3600",     "Slate 7"),
-        ("mt6000",     "Flint 2"),
-        ("axt1800",    "Slate AX"),
-        ("mt3000",     "Beryl AX"),
-        ("mt2500",     "Beryl"),
-        ("mt1300",     "Beryl"),
-        ("ar750s",     "Slate"),
-        ("mt300n-v2",  "Mango"),
-    )
 
-    @classmethod
-    def _friendly_model(cls, model_raw: str | None) -> str:
-        """Compact router-model string for the LA lock-screen
-        tile. Falls back to the first comma-separated chunk of
-        the kernel's verbose name when the SKU isn't in the
-        mapping ("GL.iNet E5800, Qualcomm Technologies…" → "GL.iNet
-        E5800")."""
-        if not model_raw:
-            return "Router"
-        haystack = model_raw.lower()
-        for needle, friendly in cls._MODEL_FRIENDLY:
-            if needle in haystack:
-                return friendly
-        # Fallback: keep just the first chunk before a comma.
-        return model_raw.split(",", 1)[0].strip() or "Router"
+# Mapping of GL.iNet SoC/SKU strings → human-readable router name. The
+# kernel's `/tmp/sysinfo/model` is verbose ("GL.iNet E5800, Qualcomm
+# Technologies, Inc. SDXPINN IDP MBB") and gets line-wrapped on the
+# lock screen. Keys are case-folded substrings. Add new rows here as we
+# verify them.
+_MODELS = (
+    ("e5800",      "Mudi 7"),
+    ("e750v2",     "Mudi V2"),
+    ("e750",       "Mudi"),
+    ("xe3000",     "Puli AX"),
+    ("x3000",      "Spitz AX"),
+    ("be9300",     "Flint 3"),
+    ("be3600",     "Slate 7"),
+    ("mt6000",     "Flint 2"),
+    ("axt1800",    "Slate AX"),
+    ("mt3000",     "Beryl AX"),
+    ("mt2500",     "Brume 2"),
+    ("mt1300",     "Beryl"),
+    ("ar750s",     "Slate"),
+    ("mt300n-v2",  "Mango"),
+)
+
+
+def friendly_model(raw: str | None) -> str:
+    """"Mudi 7". For a model not in the table, the kernel's name up to
+    the first comma: "GL.iNet E5800, Qualcomm..." → "GL.iNet E5800"."""
+    text = (raw or "").lower()
+    return next((name for key, name in _MODELS if key in text),
+                (raw or "").split(",", 1)[0].strip() or "Router")

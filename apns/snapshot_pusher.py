@@ -34,9 +34,10 @@ import hashlib
 import json
 import time
 from typing import Any
-from glintd.apns.recipients import cohorts as token_cohorts
+from glintd.apns.recipients import cohorts as token_cohorts, forget
 from glintd.apns.relay_client import push as relay_push
 from glintd.apns.thresholds import _clients_now
+from glintd.collectors import pings
 
 
 class SnapshotPusher:
@@ -62,18 +63,20 @@ class SnapshotPusher:
         # Borrow the LA's payload builder. We don't want to
         # re-implement carrier / public-IP / tunnel poll three times.
         self._la = live_activity
-        self.last_push_at: float = 0.0
+        # Monotonic: the clock is set some time after the boot.
+        self.last_push_at: float = -1e9
         self.last_payload_hash: str | None = None
+        self._was_ok: bool | None = None
         self._route: tuple | None = None
         self._next_look: float = 0.0
 
     def tick(self, store, caps) -> None:
-        now = time.time()
+        now = time.monotonic()
         # Fast bail: any registered widget-capable tokens at all?
         # Widget-snapshot push uses the same `push_tokens` rows as
-        # alert pushes (platform="ios" / "macos") - the relay
-        # decides push-type from the event string, not the platform.
-        cohorts = token_cohorts(store, ("ios", "macos"))
+        # alert pushes - the relay decides from the event string that
+        # this one is silent, and sends it through APNs or FCM.
+        cohorts = token_cohorts(store, ("ios", "macos", "android"))
         if not cohorts:
             return
 
@@ -115,7 +118,9 @@ class SnapshotPusher:
         # here mirror Swift's `WidgetSnapshot.init` defaults so
         # absence-side semantics match between local and pushed
         # payloads.
-        state.setdefault("tunnelKillswitch", False)
+        via = state.get("exitTunnel")
+        state.setdefault("tunnelKillswitch",
+                         self._la.kill_switch(via) if via else False)
         state.setdefault("batteryTimeRemaining", state.get("batteryLeft"))
         state.setdefault("schema", 1)
         # Devices online behind the router, for the round Lock Screen
@@ -123,6 +128,10 @@ class SnapshotPusher:
         # push asks. Without it each push would blank the count the
         # app wrote.
         state.setdefault("clientsCount", _clients_online())
+        # What the devices behind the router get, as in the Live
+        # Activity. Android shows it in its own live status.
+        state.setdefault("tunnelPingMs", pings.through(via) if via else None)
+        state.setdefault("batteryTempC", self._battery_temp(store))
 
         fingerprint = self._fingerprint(state)
         # Heartbeat override: even if the user's parked their router
@@ -137,8 +146,7 @@ class SnapshotPusher:
             return
 
         # Anchor BEFORE attempting the push so a flaky relay doesn't
-        # turn into a per-tick retry loop. Same rationale as the
-        # rate-limit anchor in `LiveActivityUpdater.tick`.
+        # turn into a per-tick retry loop.
         self.last_push_at = now
 
         invalid: list[str] = []
@@ -168,36 +176,16 @@ class SnapshotPusher:
                 environment=env,
             )
             invalid.extend(dead)
-            any_ok = any_ok or ok
-        # Only update the dedup hash on at-least-one-success; a
-        # blanket prune (all tokens 410'd) shouldn't lock us into
-        # "skip next tick" because the next snapshot might land on
-        # a fresh token that the user installs in the meantime.
-        if invalid and len(invalid) == total_tokens:
-            self.last_payload_hash = None
-        else:
-            self.last_payload_hash = fingerprint
-        # One log line per successful tick. Cadence is 5-15 min so
-        # this won't flood. Lets ops verify the pipeline works
-        # without scraping the relay's journal - and gives us a
-        # local timeline if APNs starts dropping pushes silently.
-        print(f"[glintd] widget.snapshot push: ok={any_ok} "
-              f"tokens={total_tokens} invalid={len(invalid)} "
-              f"heartbeat={'yes' if elapsed >= self.HEARTBEAT_S else 'no'}",
-              flush=True)
-
-        if invalid:
-            try:
-                placeholders = ",".join("?" for _ in invalid)
-                store.conn.execute(
-                    f"DELETE FROM push_tokens WHERE token IN "
-                    f"({placeholders})",
-                    invalid)
-                print(f"[glintd] pruned {len(invalid)} APNs-rejected "
-                      f"widget-snapshot token(s)", flush=True)
-            except Exception as e:
-                print(f"[glintd] widget-snapshot prune failed: {e}",
-                      flush=True)
+            any_ok = any_ok or bool(ok)
+        # What did not arrive is not what the phones show.
+        self.last_payload_hash = fingerprint if any_ok else None
+        # Only changes are logged: the router's log keeps just the last
+        # few hundred lines of all its services.
+        if any_ok != self._was_ok:
+            self._was_ok = any_ok
+            print(f"[glintd] widget.snapshot push: ok={any_ok} "
+                  f"tokens={total_tokens} invalid={len(invalid)}", flush=True)
+        forget(store, invalid, "a widget update")
 
     # ---- helpers ----
 
@@ -216,6 +204,14 @@ class SnapshotPusher:
         if row is None:
             return True
         return row["value"] > 0.5
+
+    def _battery_temp(self, store) -> int | None:
+        """None without a battery, or when nothing was read lately."""
+        row = store.conn.execute(
+            "SELECT value FROM samples_hot "
+            "WHERE metric = 'battery.temp_c' AND ts >= ? "
+            "ORDER BY ts DESC LIMIT 1", (int(time.time()) - 600,)).fetchone()
+        return round(row["value"]) if row else None
 
     def _fingerprint(self, state: dict[str, Any]) -> str:
         """Stable hash of the meaningful payload fields. Excludes

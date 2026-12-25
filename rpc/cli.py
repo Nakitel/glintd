@@ -8,7 +8,7 @@ install.sh.
 Usage:
     python3 -m glintd.rpc.cli ping '{}'
     python3 -m glintd.rpc.cli get_history '{"metric":"battery.pct","since":1730000000}'
-    python3 -m glintd.rpc.cli stream_snapshots '{}'   # long-running
+    python3 -m glintd.rpc.cli stream_snapshots '{"client":"<id>"}'   # long-running
 
 The streaming form is intended to be opened via SSH directly
 (not through ubus, which is request/response). The Glint app's
@@ -18,6 +18,7 @@ clients split on '\\n'.
 """
 from __future__ import annotations
 import json
+import math
 import os
 import signal
 import sys
@@ -31,6 +32,10 @@ from glintd.rpc.context import open_store
 # without change so the client can detect a stalled stream.
 STREAM_INTERVAL_S = 1.0
 STREAM_HEARTBEAT_S = 30.0
+# After this long a stream ends by itself, and a client that is still
+# there opens the next one. That bounds what an abandoned one costs. Not
+# for apps before 1.2.9: they open one and leave it at that.
+STREAM_LIFETIME_S = 600.0
 
 
 def main():
@@ -58,40 +63,47 @@ def main():
     print(json.dumps(result, separators=(",", ":")))
 
 
-def _reap_stale_streams() -> None:
-    """Kill any other `stream_snapshots` CLI processes before this
-    one starts. Only one live snapshot stream per router is ever
-    useful - the app keeps a single consumer. Stale ones pile up
-    because an SSH exec channel isn't always torn down on the client
-    side: dropbear keeps the abandoned reader's channel open, so the
-    writer never sees BrokenPipe and lingers (observed 8 python procs
-    at ~27 MB RSS each holding ~190 MB). Enforcing "one stream" here
-    makes the leak self-correcting - each fresh stream the app opens
-    reaps the orphaned ones. Best-effort: any /proc race just skips
-    that pid."""
+def _reap_stale_streams(client: str) -> None:
+    """Kill the streams this client left behind. An SSH exec channel
+    isn't always torn down on the client side: dropbear keeps the
+    abandoned reader's channel open, so the writer never sees BrokenPipe
+    and lingers (observed 8 python procs at ~27 MB RSS each).
+
+    `client` is the id an app sends with its request. Another phone or
+    Mac on the same router has another one, and its stream goes on. Apps
+    before 1.2.9 send none and share "". Best-effort: any /proc race
+    just skips that pid."""
     me = os.getpid()
     try:
-        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+        pids = [int(p) for p in os.listdir("/proc") if p.isdigit()]
     except OSError:
         return
     for pid in pids:
-        if int(pid) == me:
+        if pid == me:
             continue
         try:
             with open(f"/proc/{pid}/cmdline", "rb") as f:
-                cmd = f.read().replace(b"\x00", b" ").decode("utf-8", "ignore")
+                cmd = f.read().decode("utf-8", "replace").split("\0")
+            if _stream_client(cmd) == client:
+                os.kill(pid, signal.SIGKILL)
         except OSError:
-            continue
-        if "glintd.rpc.cli" in cmd and "stream_snapshots" in cmd:
-            try:
-                os.kill(int(pid), signal.SIGKILL)
-            except OSError:
-                pass
+            pass
+
+
+def _stream_client(cmdline: list[str]) -> str | None:
+    """The client id of a stream process, None for any other process."""
+    if "glintd.rpc.cli" not in cmdline or "stream_snapshots" not in cmdline:
+        return None
+    try:
+        args = json.loads(cmdline[cmdline.index("stream_snapshots") + 1])
+        return str(args.get("client") or "")
+    except (IndexError, ValueError, AttributeError):
+        return ""
 
 
 def _run_stream(args: dict) -> None:
     """Stream snapshot deltas as newline-separated JSON until
-    stdout closes. Format per line:
+    stdout closes or STREAM_LIFETIME_S is over. Format per line:
 
         {"ts": <int>, "samples": {metric: {"ts": ..., "value": ...}}}
 
@@ -103,19 +115,22 @@ def _run_stream(args: dict) -> None:
     stdout is flushed immediately - the SSH pipe is line-buffered
     by default on busybox.
     """
-    _reap_stale_streams()
+    _reap_stale_streams(str(args.get("client") or ""))
     store = open_store()
     last_signature: tuple = ()
     last_version = None
     rows: dict = {}
+    # Monotonic: the clock may be set while the stream runs.
+    end = time.monotonic() + (STREAM_LIFETIME_S if args.get("client")
+                              else math.inf)
     last_emit = 0.0
     metrics_filter: set | None = None
     if isinstance(args.get("metrics"), list):
         metrics_filter = {str(m) for m in args["metrics"] if m}
 
     try:
-        while True:
-            now = time.time()
+        while time.monotonic() < end:
+            now = time.monotonic()
             # Going through the samples every second is most of what
             # this process does; they change a few times a minute.
             version = store.data_version()
@@ -141,7 +156,7 @@ def _run_stream(args: dict) -> None:
                 last_signature = signature
                 last_emit = now
             elif now - last_emit >= STREAM_HEARTBEAT_S:
-                sys.stdout.write(json.dumps({"heartbeat": int(now)},
+                sys.stdout.write(json.dumps({"heartbeat": int(time.time())},
                                             separators=(",", ":")))
                 sys.stdout.write("\n")
                 sys.stdout.flush()

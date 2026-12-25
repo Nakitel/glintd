@@ -18,6 +18,7 @@ from __future__ import annotations
 import math
 import os
 import sqlite3
+import sys
 import time
 from typing import Optional
 
@@ -27,9 +28,63 @@ HOT_RES_S, HOT_KEEP_S   = 15,  60 * 60       # 1 h
 WARM_RES_S, WARM_KEEP_S = 60,  6 * 3600       # 6 h
 COOL_RES_S, COOL_KEEP_S = 300, 24 * 3600      # 24 h
 
+# In RAM. Only root can write to /var/run, unlike /tmp, where any
+# process could put a database of its own before the daemon starts.
+DB_PATH = "/var/run/glintd/glintd.db"
+# The copy of it on flash, for the next boot.
+SNAPSHOT_PATH = "/etc/glintd/state.db"
+
 # Rows kept in the event journal and in the list of known devices.
 EVENTS_KEEP = 500
+# Of them for the devices that joined: whoever is near the router can
+# make up as many of those as they like.
+CLIENT_EVENTS_KEEP = 200
 CLIENTS_KEEP = 1000
+
+
+def restore(path: str, snapshot: str, schema_path: str) -> bool:
+    """The live database is gone after a reboot: make it again from the
+    copy on flash. For whoever comes first, the daemon or a request of
+    the app. An app that registers its phone does not wait for the
+    daemon, and must not do it in an empty database.
+
+    Returns whether it was made here."""
+    if os.path.exists(path) or not os.path.isfile(snapshot):
+        return False
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    import shutil                   # slow to load, needed once a boot
+    tmp = f"{path}.{os.getpid()}"
+    try:
+        shutil.copyfile(snapshot, tmp)
+        away = max(0, int(time.time() - os.path.getmtime(snapshot)))
+        copy = Store(tmp, schema_path)
+        try:
+            # Tells a database that no daemon of this boot has used yet.
+            copy.conn.execute("DELETE FROM meta WHERE key = 'boot_ts'")
+            # Early versions did not note which of Apple's two servers a
+            # token belongs to.
+            copy.conn.execute("DELETE FROM push_tokens WHERE "
+                              "environment IS NULL AND platform != 'android'")
+            # No phone could register while the router was off.
+            copy.conn.execute(
+                "UPDATE push_tokens SET registered = registered + ?", (away,))
+        finally:
+            copy.conn.close()       # folds the WAL in
+        os.link(tmp, path)          # fails when somebody was quicker
+        return True
+    except FileExistsError:
+        return False
+    except (OSError, sqlite3.Error) as e:
+        # Not on stdout: that is the answer to the app.
+        print(f"[glintd] snapshot restore failed: {e}",
+              file=sys.stderr, flush=True)
+        return False
+    finally:
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.remove(tmp + suffix)
+            except OSError:
+                pass
 
 
 class Store:
@@ -37,13 +92,13 @@ class Store:
         self.path = path
         # {table: end of the last bucket promoted into it}
         self._promoted: dict[str, int] = {}
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
         self.conn = sqlite3.connect(path, isolation_level=None,
                                     check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         with open(schema_path) as f:
             self.conn.executescript(f.read())
-        # The DB lives on tmpfs (/tmp), so the WAL is RAM too. The
+        # The DB lives on tmpfs, so the WAL is RAM too. The
         # default autocheckpoint (1000 pages ≈ 4 MB) let the WAL grow
         # larger than the main DB itself (observed 4.3 MB WAL vs 3 MB
         # DB), doubling the daemon's RAM footprint for the same data.
@@ -64,6 +119,10 @@ class Store:
         # this line landed.
         self._add_column_if_missing("push_tokens", "disabled_events", "TEXT")
         self._add_column_if_missing("push_tokens", "environment", "TEXT")
+        # Written by 1.1.4 and older, see rpc/tokens.py.
+        self.conn.execute(
+            "UPDATE push_tokens SET platform = 'android' "
+            "WHERE platform = 'fcm'")
 
     def _add_column_if_missing(self, table: str, column: str,
                                type_decl: str) -> None:
@@ -170,6 +229,21 @@ class Store:
                 GROUP BY metric, bucket_ts
                 HAVING {columns.split(", ")[1]} IS NOT NULL
             """, (start, end))
+            value = "value" if source == "samples_hot" else "avg_v"
+            # The kind of uplink is a code: the average of Ethernet and
+            # SIM 1 would be a third kind. The most frequent one instead.
+            # SQLite takes `code` from the row that has the MAX.
+            self.conn.execute(f"""
+                INSERT OR REPLACE INTO {target}(metric, ts, min_v, avg_v, max_v)
+                SELECT metric, bucket_ts, code, code, code FROM (
+                    SELECT metric, bucket_ts, code, MAX(n) FROM (
+                        SELECT metric, ts / {bucket} * {bucket} AS bucket_ts,
+                               ROUND({value}) AS code, COUNT(*) AS n
+                        FROM {source}
+                        WHERE metric = 'internet.kind' AND ts >= ? AND ts < ?
+                        GROUP BY bucket_ts, code)
+                    GROUP BY bucket_ts)
+            """, (start, end))
         self._promoted[target] = end
 
     # ---- reads ----
@@ -191,33 +265,7 @@ class Store:
                 if rows:
                     return rows
             return []
-        if tier == "hot":
-            cur = self.conn.execute(
-                "SELECT ts, value FROM samples_hot "
-                "WHERE metric = ? AND ts >= ? ORDER BY ts",
-                (metric, since))
-            return [{"ts": r["ts"], "value": r["value"]} for r in cur]
-        else:
-            table = f"samples_{tier}"
-            cur = self.conn.execute(
-                f"SELECT ts, min_v, avg_v, max_v FROM {table} "
-                f"WHERE metric = ? AND ts >= ? ORDER BY ts",
-                (metric, since))
-            return [{"ts": r["ts"],
-                     "min": r["min_v"],
-                     "avg": r["avg_v"],
-                     "max": r["max_v"]} for r in cur]
-
-    def _auto_tier(self, since: int) -> str:
-        # Kept for symmetry / explicit-tier callers; the auto path
-        # uses _auto_tier_chain below for the empty-fallback case.
-        now = int(time.time())
-        window = now - since
-        if window <= HOT_KEEP_S:
-            return "hot"
-        if window <= WARM_KEEP_S:
-            return "warm"
-        return "cool"
+        return self._query_tier(metric, since, tier)
 
     def _auto_tier_chain(self, since: int) -> list[str]:
         """Tiers to try in order of preference. Picks the
@@ -284,6 +332,8 @@ class Store:
         for stale in (tmp, path + "-wal", path + "-shm"):
             if os.path.exists(stale):
                 os.remove(stale)
+        # For root only: the addresses of the user's phones are in it.
+        os.close(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
         self.conn.execute("VACUUM INTO ?", (tmp,))
         # SQLite does not sync the copy. Renaming an unsynced file over
         # the last good one could leave neither after a power cut.
@@ -294,6 +344,36 @@ class Store:
             os.close(fd)
         os.replace(tmp, path)
 
+    def shift_clock(self, since: int, started: int, step: int,
+                    now: int) -> None:
+        """The clock was wrong until now and has just been set. Move
+        what was written with it, from `since` on, to the real time.
+        `started` is when this daemon did, by the old clock."""
+        self.conn.execute("BEGIN IMMEDIATE")
+        with self.conn:         # all of it or nothing
+            # In two steps: a row moved straight to its new place could
+            # replace one that has not moved yet.
+            self.conn.execute(
+                "UPDATE samples_hot SET ts = -(ts + ?) WHERE ts >= ?",
+                (step, since))
+            self.conn.execute(
+                "UPDATE OR REPLACE samples_hot SET ts = -ts WHERE ts < 0")
+            self.conn.execute(
+                "UPDATE events SET ts = ts + ? WHERE ts >= ?", (step, since))
+            self.conn.execute(
+                "UPDATE push_tokens SET registered = registered + ? "
+                "WHERE registered >= ?",
+                # A clock that was behind had stood still while the router
+                # was off, when no phone could register.
+                (step, 0 if step > 0 else started))
+            # The next roll makes these buckets again.
+            for table in ("samples_warm", "samples_cool"):
+                self.conn.execute(
+                    f"DELETE FROM {table} WHERE ts >= ? OR ts > ?",
+                    (since - COOL_RES_S, now))
+            self.conn.execute("DELETE FROM samples_hot WHERE ts > ?", (now,))
+        self._promoted.clear()
+
     # ---- event journal ----
 
     def add_event(self, event: str, title: str, body: str,
@@ -303,8 +383,15 @@ class Store:
             "VALUES (?, ?, ?, ?)",
             (int(time.time()) if ts is None else ts, event, title, body))
         self.conn.execute(
-            "DELETE FROM events WHERE id <= "
-            "(SELECT MAX(id) FROM events) - ?", (EVENTS_KEEP,))
+            "DELETE FROM events WHERE id NOT IN "
+            "(SELECT id FROM events ORDER BY id DESC LIMIT ?)",
+            (EVENTS_KEEP,))
+        if event == "client.new":
+            self.conn.execute(
+                "DELETE FROM events WHERE event = ? AND id NOT IN "
+                "(SELECT id FROM events WHERE event = ? "
+                " ORDER BY id DESC LIMIT ?)",
+                (event, event, CLIENT_EVENTS_KEEP))
 
     def recent_events(self, limit: int = 200) -> list[dict]:
         """Newest first."""

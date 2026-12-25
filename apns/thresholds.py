@@ -13,68 +13,53 @@ Events:
                           plugged in, was on cellular)
     wan.failover_down   - moved to a lesser uplink (e.g. ethernet
                           unplugged, falling back to cellular)
-    battery.low         - `battery.pct` dropped below 20
-    battery.critical    - `battery.pct` dropped below 10
+    battery.low         - on battery, below 20 %
+    battery.critical    - on battery, below 10 %
     battery.unplugged   - `battery.charging` flipped 1 → 0 with pct < 95
     battery.charging    - flipped 0 → 1
     sim.switched        - active SIM slot changed
     sim.data_80 / _100  - a SIM reached 80 / 100 % of the data limit
                           set in the router's web admin
+    vpn.down            - a WireGuard tunnel of the router's own sends,
+                          and its server has not answered for 4 min
+    vpn.up              - it answers again after vpn.down
     client.new          - a device never seen before joined
     pings.all_dead      - there is a route, but no pinged host has
                           answered for 90 s
     pings.recovered     - a host answers again after pings.all_dead
+    sms.received        - one for each SMS
+    router.booted       - the daemon is up within 5 min of the kernel
 
 Every event is also written to the journal (`get_events`), whether
 or not a phone is registered or the push was muted. SMS are not:
 their text belongs in Messages only.
 
-State across ticks is stored in `state` dict (in-memory) so we
-fire on transitions only. Persistence isn't required - restart
-just resets edge detection, worst case the user gets a re-fire
-of an active alert which is harmless.
+An alert that could not leave the router waits for the next time the
+relay is reached, up to RETRY_FOR_S. A lost uplink is when most alerts
+happen, and exactly when none of them can be sent.
+
+State across ticks is in-memory so we fire on transitions only.
+Persistence isn't required - restart just resets edge detection, worst
+case the user gets a re-fire of an active alert which is harmless.
 """
 from __future__ import annotations
 import json
 import os
 import subprocess
 import time
-from typing import Any
-from glintd.apns.relay_client import push
+from glintd.apns import recipients
+from glintd.apns.liveactivity import LiveActivityUpdater, friendly_model
+from glintd.apns.relay_client import push, router_id
+from glintd.collectors import signal, tunnels, uplink
 
 
-# Uplink ranking by kind. Higher wins; lets the engine tell "uplink
-# upgraded" from "uplink degraded" when the default route moves.
-_UPLINK_RANK = {
-    "ethernet":       30,
-    "Wi-Fi repeater": 20,
-    "Wi-Fi":          20,
-    "tethering":      15,
-    "cellular":       10,
+# The kinds of uplink, best first: what to call them in an alert.
+_UPLINKS = {
+    "ethernet":  "ethernet",
+    "wifi":      "Wi-Fi",
+    "tethering": "tethering",
+    "cellular":  "cellular",
 }
-
-
-def _wan_label(name: str) -> str:
-    """Human-readable name for an iface in the notification body.
-    GL.iNet supports more than just ethernet / cellular: Wi-Fi
-    repeater (wlan-sta family) and USB tethering (rndis / usb /
-    tether) both show up as alternative WAN routes. Order matters
-    here - the more specific prefix matches (e.g. wlan-sta) have
-    to come before the generic "wlan" -> Wi-Fi catch-all.
-    """
-    n = name.lower()
-    if n.startswith("rmnet_") or n.startswith("wwan"):
-        return "cellular"
-    if n.startswith("rndis") or n.startswith("usb") or "tether" in n:
-        return "tethering"
-    if n.startswith("apcli") or (
-            "sta" in n and n.startswith(("wlan", "wifi", "ra", "ath", "phy"))):
-        return "Wi-Fi repeater"
-    if n.startswith("eth") or n in ("wan", "lan"):
-        return "ethernet"
-    if n.startswith("wlan") or n.startswith("wifi"):
-        return "Wi-Fi"
-    return name
 
 
 # Per-event default minimum interval between identical fires
@@ -83,7 +68,6 @@ def _wan_label(name: str) -> str:
 # tray quiet during bad-network thrashing.
 COOLDOWN_S = {
     "wan.lost":           300,
-    "wan.recovered":      300,
     "wan.failover_up":    60,
     "wan.failover_down":  60,
     "battery.low":        1800,
@@ -91,21 +75,45 @@ COOLDOWN_S = {
     "battery.unplugged":  600,
     "battery.charging":   600,
     "sim.switched":       60,
-    # Their own state decides when they repeat; see _evaluate_quota
-    # and _evaluate_clients.
+    "pings.all_dead":     300,
+    # The end of an outage is told when its beginning was; see `_end`.
+    "wan.recovered":      0,
+    "pings.recovered":    0,
+    # Their own state decides when they repeat; see _evaluate_quota,
+    # _evaluate_clients, _evaluate_tunnels and _evaluate_sms.
     "sim.data_80":        0,
     "sim.data_100":       0,
     "client.new":         0,
-    "vpn.up":             60,
-    "vpn.down":           60,
-    "pings.all_dead":     300,
-    "pings.recovered":    300,
-    # SMS arrivals burst (operator promo blasts can land 3 in a
-    # row) - keep the cooldown low so each genuine new message
-    # fires its own notification, but not so low that a flood
-    # blows up the user's tray.
-    "sms.received":       2,
+    "vpn.up":             0,
+    "vpn.down":           0,
+    "sms.received":       0,
 }
+
+# How long an alert that could not be sent is worth sending, and how
+# many of them are kept.
+RETRY_FOR_S = 900
+RETRY_KEEP = 30     # one event is up to three, for iPhone, Mac and Android
+
+# An end that makes the news of the beginning pointless when both reach
+# the phone together.
+_ENDS = {"wan.recovered": "wan.lost", "pings.recovered": "pings.all_dead",
+         "vpn.up": "vpn.down"}
+
+# WireGuard renews its handshake every 2 min while there is traffic, and
+# gives up on a server that is silent for 3.
+TUNNEL_UP_S = 180
+TUNNEL_DOWN_S = 240
+
+# More SMS than this at once are one alert with their number.
+SMS_AT_ONCE = 5
+
+# Strangers cause these alerts, by sending SMS or by joining the Wi-Fi
+# under one address after another. For each of the two events, so many in
+# a row and one more every so many seconds. Any above that wait and are
+# told as a number, so that they do not use up what the relay accepts
+# from a router and take the place of the other alerts.
+STRANGERS_AT_ONCE = 20
+STRANGERS_EVERY_S = 180
 
 
 # How often the SIM counters are compared with their limits.
@@ -123,29 +131,26 @@ class ThresholdEngine:
     def __init__(self):
         # event_id → unix-seconds of last fire
         self.last_fire: dict[str, int] = {}
-        # metric → last seen value (for edge detection)
-        self.prev_value: dict[str, float] = {}
-        # parallel store for non-numeric tracking (active SIM slot,
-        # primary WAN iface name) - using prev_value would conflate
-        # the two and risk type errors.
-        self.prev_string: dict[str, str] = {}
-        # SMS filenames we've already seen (union of incoming/ and
-        # storage/). Lazy-init on first SMS tick (None) so we don't
-        # flood the tray with the existing inbox right after daemon
-        # startup.
-        self.seen_sms: set[str] | None = None
-        # Stashed during evaluate() so `_fire` can prune
-        # APNs-rejected tokens without us threading store through
-        # every call site (~10 fires from this file). The daemon's
-        # main loop is single-threaded, so the lifetime is "one
-        # call to evaluate" - no concurrency hazard.
+        self._charging: bool | None = None
+        # 0 fine, 1 low, 2 critical
+        self._battery_level = 0
+        # The most charge since the charger was connected.
+        self._charged_to = 0
+        self._sim: int | None = None
+        self._uplink: str | None = None
+        # SMS filenames of this check and of the one before. None until
+        # the first check: the existing inbox is not news.
+        self._sms: set[str] | None = None
+        self._sms_before: set[str] = set()
+        # {event: (alerts left, as of)}, see _room
+        self._allowance: dict[str, tuple[float, int]] = {}
+        # {event: how many have not been told yet}
+        self._untold = {"sms.received": 0, "client.new": 0}
+        # Stashed during evaluate() so `_fire` can write the journal and
+        # prune rejected tokens. The daemon's main loop is
+        # single-threaded.
         self._store = None
-        # Last router-uptime sample. Reset to None at startup; the
-        # first non-None comparison after that detects a kernel-level
-        # reboot (uptime regressed) and fires `router.booted`. Cleaner
-        # than tracking daemon-process lifetime because users sometimes
-        # bounce just the daemon without rebooting the box.
-        self._prev_router_uptime: float | None = None
+        self._boot_checked = False
         # When the current outage began, None while all is well.
         self._route_lost_at: int | None = None
         self._internet_lost_at: int | None = None
@@ -155,151 +160,138 @@ class ThresholdEngine:
         # samples from before an outage or a restart from reading as
         # silence.
         self._online_since: int | None = None
+        # {interface: {"since", "tx", "sent_at", "silent", "down"}}
+        self._tunnels: dict[str, dict] = {}
         self._quota_due = 0
         # Slots whose counter just fell; see _evaluate_quota.
         self._quota_fell: set[int] = set()
+        # Events whose last fire passed the cooldown, by their key (see
+        # `_fire`); see `_end`.
+        self._told: set[str] = set()
+        # Alerts for the next time the relay is reached. After a failure
+        # new ones do not try again at once: every try holds the
+        # collectors up.
+        self._waiting: list[dict] = []
+        self._no_try_before = 0.0
+
+    @property
+    def has_waiting(self) -> bool:
+        return bool(self._waiting)
+
+    def clock_moved(self, step: int, now: int) -> None:
+        """The router's clock was wrong and has just been set."""
+        self.last_fire = {e: t + step for e, t in self.last_fire.items()}
+        for name in ("_route_lost_at", "_internet_lost_at"):
+            if getattr(self, name) is not None:
+                setattr(self, name, getattr(self, name) + step)
+        for alert in self._waiting:
+            alert["until"] += step
+        # Pings and handshakes carry the old time until the next one.
+        if self._online_since is not None:
+            self._online_since = now
+        for t in self._tunnels.values():
+            t["since"], t["sent_at"] = now, 0
+        self._quota_due = 0
 
     def evaluate(self, store, caps, tokens: list[dict]) -> None:
-        """One pass. `store` is the daemon's Store; `tokens` is the
-        list of registered device-token dicts. Returns nothing -
-        side effects only (journal, push, state update). Runs with
-        no tokens as well: the journal has to have the events that
-        happened before anyone looked."""
-        # Stash for `_fire` - see __init__'s comment.
+        """One pass. `store` is the daemon's Store; `tokens` is
+        `recipients.phones()`. Returns nothing - side effects only
+        (journal, push, state update). Runs with no tokens as well: the
+        journal has to have the events that happened before anyone
+        looked."""
         self._store = store
         now = int(time.time())
-        # Pull latest hot row per relevant metric. We don't
-        # need history here - only the freshest sample.
-        latest: dict[str, float] = {}
-        for metric in self._watched_metrics(caps):
-            row = store.conn.execute(
-                "SELECT value FROM samples_hot "
-                "WHERE metric = ? ORDER BY ts DESC LIMIT 1",
-                (metric,)).fetchone()
-            if row is not None:
-                latest[metric] = row["value"]
-
-        # - battery -
-        if "battery.pct" in latest:
-            pct = latest["battery.pct"]
-            self._maybe_fire("battery.critical", pct < 10,
-                             tokens, now,
-                             title="Mudi battery critical",
-                             body=f"{int(pct)}% - find a charger.")
-            self._maybe_fire("battery.low", pct < 20 and pct >= 10,
-                             tokens, now,
-                             title="Mudi battery low",
-                             body=f"{int(pct)}% remaining.")
-        if "battery.charging" in latest:
-            charging = latest["battery.charging"] > 0.5
-            prev = self.prev_value.get("battery.charging")
-            pct = int(latest.get("battery.pct", 0))
-            if prev is not None and prev > 0.5 and not charging:
-                if pct < 95:
-                    self._fire("battery.unplugged", tokens, now,
-                               title="Mudi unplugged",
-                               body=f"Running on battery, {pct}% left.")
-            elif prev is not None and prev <= 0.5 and charging:
-                self._fire("battery.charging", tokens, now,
-                           title="Mudi charging",
-                           body=f"Power restored at {pct}%.")
-            self.prev_value["battery.charging"] = float(charging)
-
-        # - sim switch - read the active slot from the cellular ubus
-        # method (same source the live-state path uses). Fire
-        # whenever the slot id changes between ticks. We carry the
-        # carrier name into the notification body so the user sees
-        # "SIM 2 (Vodafone UA)" instead of a bare slot number.
-        active = _active_sim_now()
-        if active is not None:
-            slot, carrier = active
-            prev_slot = self.prev_string.get("__active_sim_slot__")
-            if prev_slot is not None and prev_slot != slot:
-                friendly = f"SIM {slot}"
-                if carrier:
-                    friendly += f" ({carrier})"
-                self._fire("sim.switched", tokens, now,
-                           title="SIM switched",
-                           body=f"Cellular switched to {friendly}.")
-            self.prev_string["__active_sim_slot__"] = slot
-
+        self._evaluate_boot(tokens, now)
+        if caps.has_battery or caps.has_mcu:
+            self._evaluate_battery(store, caps, tokens, now)
+        if caps.has_modem:
+            self._evaluate_sim(tokens, now)
         online = self._evaluate_uplink(tokens, now)
-
-        # - VPN tunnel up/down - derived from per-peer handshake
-        # age. WireGuard considers a peer alive if a handshake
-        # completed in the last ~3 min; we use 180 s as the cutoff
-        # (one beyond the protocol's keepalive interval). A peer
-        # transitioning from "stale handshake" to "fresh" is
-        # `vpn.up`; the reverse is `vpn.down`. Per-peer state lives
-        # in `prev_value` keyed by `__vpn_<peer>__` so multiple
-        # tunnels each get their own edge detection.
-        for metric, value in latest.items():
-            if not (metric.startswith("tunnels.wg.")
-                    and metric.endswith(".handshake_age_s")):
-                continue
-            # tunnels.wg.<peer>.handshake_age_s
-            peer = metric.split(".")[2]
-            up_now = value <= 180.0
-            key = f"__vpn_{peer}__"
-            prev_up = self.prev_value.get(key)
-            if prev_up is not None:
-                if prev_up <= 0.5 and up_now:
-                    self._fire("vpn.up", tokens, now,
-                               title="VPN connected",
-                               body=f"Tunnel '{peer}' is up.")
-                elif prev_up > 0.5 and not up_now:
-                    self._fire("vpn.down", tokens, now,
-                               title="VPN disconnected",
-                               body=f"Tunnel '{peer}' lost handshake.")
-            self.prev_value[key] = 1.0 if up_now else 0.0
-
-        # - router reboot - kernel uptime is the cleanest signal.
-        # When this tick's uptime is LOWER than the previous tick's,
-        # the box rebooted (or the daemon restarted onto a host
-        # that did). We fire `router.booted` once per detected
-        # boot, including the boot caught when the daemon itself
-        # comes up (prev = None and current uptime < 5 min). That
-        # second clause covers users who power-cycle the router
-        # without the daemon being able to fire a "going down"
-        # event - the next launch's `router.booted` is the only
-        # signal we'll get from the daemon side.
-        try:
-            with open("/proc/uptime") as _f:
-                _cur_uptime = float(_f.read().split()[0])
-        except (OSError, ValueError, IndexError):
-            _cur_uptime = None
-        if _cur_uptime is not None:
-            _prev = self._prev_router_uptime
-            if _prev is None:
-                # Daemon just started. Fire boot only when the box
-                # itself is freshly booted (uptime < 5 min) so a
-                # daemon-only restart on a long-running router
-                # doesn't spam a misleading "router rebooted".
-                if _cur_uptime < 300:
-                    self._fire("router.booted", tokens, now,
-                               title="Router started",
-                               body="Glint companion is back online.")
-            elif _cur_uptime + 5 < _prev:
-                # Uptime regressed (with 5 s slack for clock drift).
-                self._fire("router.booted", tokens, now,
-                           title="Router rebooted",
-                           body="Router restarted and is back online.")
-            self._prev_router_uptime = _cur_uptime
-
         if online:
             self._evaluate_pings(store, tokens, now)
+        if online and caps.has_wireguard and self._internet_lost_at is None:
+            self._evaluate_tunnels(tokens, now)
         if caps.has_modem:
             self._evaluate_quota(store, tokens, now)
         self._evaluate_clients(store, tokens, now)
-
-        # - SMS arrivals - list /etc/spool/sms/{incoming,storage}/
-        # each tick, diff against the set we saw last time. New
-        # filenames → one push each, with sender + first chunk of
-        # the body parsed straight out of the smstools file.
-        # Skipped when neither spool dir exists (Wi-Fi-only boards)
-        # so we don't burn syscalls on every threshold tick.
         if caps.has_modem:
             self._evaluate_sms(tokens, now)
+
+    def _evaluate_boot(self, tokens: list[dict], now: int) -> None:
+        """Once per start of the daemon. `glintd restart` on a router
+        that has been up for longer is not a boot."""
+        if self._boot_checked:
+            return
+        self._boot_checked = True
+        uptime = _router_uptime()
+        if uptime is not None and uptime < 300:
+            self._fire("router.booted", tokens, now,
+                       title="Router started",
+                       body="Glint companion is back online.")
+
+    def _evaluate_battery(self, store, caps, tokens: list[dict],
+                          now: int) -> None:
+        def reading(metric: str) -> float | None:
+            row = store.conn.execute(
+                "SELECT value FROM samples_hot WHERE metric = ? "
+                "AND ts > ? ORDER BY ts DESC LIMIT 1",
+                (metric, now - 300)).fetchone()
+            return row["value"] if row else None
+
+        level_now, plugged = reading("battery.pct"), reading("battery.charging")
+        pct = None if level_now is None else int(level_now)
+        name = friendly_model(caps.model)
+        before = self._charging
+        if plugged is not None:
+            self._charging = plugged > 0.5
+        unplugged = before is True and self._charging is False
+        if unplugged:
+            if pct is None or pct < 95:
+                left = "." if pct is None else f", {pct}% left."
+                self._fire("battery.unplugged", tokens, now,
+                           title=f"{name} unplugged",
+                           body=f"Running on battery{left}")
+        elif before is False and self._charging is True:
+            at = "." if pct is None else f" at {pct}%."
+            self._fire("battery.charging", tokens, now,
+                       title=f"{name} charging",
+                       body=f"Power restored{at}")
+        if pct is None:
+            return
+        self._charged_to = max(self._charged_to, pct) if self._charging else 0
+        level = 2 if pct < 10 else 1 if pct < 20 else 0
+        if level <= self._battery_level:
+            self._battery_level = level
+            return
+        # No warning at 15 % while it charges. But a weak port may give
+        # less than the router needs.
+        if self._charging and pct > self._charged_to - 2:
+            return
+        self._battery_level = level
+        if unplugged:
+            # Who heard of that has just read how much is left.
+            tokens = [t for t in tokens
+                      if "battery.unplugged" in t["disabled_events"]]
+        if level == 2:
+            self._fire("battery.critical", tokens, now,
+                       title=f"{name} battery critical",
+                       body=f"{pct}% - find a charger.")
+        else:
+            self._fire("battery.low", tokens, now,
+                       title=f"{name} battery low",
+                       body=f"{pct}% remaining.")
+
+    def _evaluate_sim(self, tokens: list[dict], now: int) -> None:
+        active = signal.online_slot()
+        if active is None:
+            return
+        slot, carrier = active
+        before, self._sim = self._sim, slot
+        if before is not None and before != slot:
+            named = f"SIM {slot} ({carrier})" if carrier else f"SIM {slot}"
+            self._fire("sim.switched", tokens, now,
+                       title="SIM switched",
+                       body=f"Cellular switched to {named}.")
 
     def _evaluate_uplink(self, tokens: list[dict], now: int) -> bool:
         """Follow the kernel's default route: which kind of uplink
@@ -307,20 +299,20 @@ class ThresholdEngine:
         the ethernet port alone says neither - unplugging the cable
         on a router that falls back to its SIM is not an outage.
         Returns whether the router has an uplink."""
-        dev = _default_route_dev()
+        dev = uplink.default_route_dev()
         if dev is None:
             return self._route_lost_at is None  # could not tell
-        prev = self.prev_string.get("__uplink__")
         if not dev:
             self._routeless += 1
             self._online_since = None
             # The route is gone for a moment during every failover;
             # only the second miss in a row is an outage.
-            if (self._routeless == 2 and prev is not None
+            if (self._routeless == 2 and self._uplink is not None
                     and self._route_lost_at is None):
                 self._route_lost_at = now
                 # One outage, one pair of events.
                 self._internet_lost_at = None
+                self._withdraw("pings.all_dead")
                 self._fire("wan.lost", tokens, now,
                            title="WAN dropped",
                            body="No upstream link on the router.")
@@ -328,25 +320,29 @@ class ThresholdEngine:
         self._routeless = 0
         if self._online_since is None:
             self._online_since = now
-        label = _wan_label(dev)
-        self.prev_string["__uplink__"] = label
+        # "" for a VPN tunnel, which goes over the link there was.
+        before = self._uplink
+        self._uplink = kind = uplink.kind(dev) or before or ""
         if self._route_lost_at is not None:
             gone = _duration(now - self._route_lost_at)
             self._route_lost_at = None
-            self._fire("wan.recovered", tokens, now,
-                       title="WAN restored",
-                       body=f"Back online via {label} after {gone}.")
-        elif prev is not None and prev != label:
-            new_r = _UPLINK_RANK.get(label, 5)
-            old_r = _UPLINK_RANK.get(prev, 5)
-            if new_r > old_r:
+            via = f" via {_UPLINKS[kind]}" if kind else ""
+            self._end("wan.recovered", tokens, now,
+                      title="WAN restored",
+                      body=f"Back online{via} after {gone}.")
+        elif before and before != kind:
+            better = (list(_UPLINKS).index(kind)
+                      < list(_UPLINKS).index(before))
+            if better:
                 self._fire("wan.failover_up", tokens, now,
                            title="WAN upgraded",
-                           body=f"Switched to {label} (was {prev}).")
-            elif new_r < old_r:
+                           body=f"Switched to {_UPLINKS[kind]} "
+                                f"(was {_UPLINKS[before]}).")
+            else:
                 self._fire("wan.failover_down", tokens, now,
                            title="WAN failover",
-                           body=f"Fell back to {label} (was {prev}).")
+                           body=f"Fell back to {_UPLINKS[kind]} "
+                                f"(was {_UPLINKS[before]}).")
         return True
 
     def _evaluate_pings(self, store, tokens: list[dict],
@@ -366,9 +362,10 @@ class ThresholdEngine:
             if self._internet_lost_at is not None:
                 gone = _duration(now - self._internet_lost_at)
                 self._internet_lost_at = None
-                self._fire("pings.recovered", tokens, now,
-                           title="Internet is back",
-                           body=f"It was unreachable for {gone}.")
+                self._online_since = now    # for the tunnels
+                self._end("pings.recovered", tokens, now,
+                          title="Internet is back",
+                          body=f"It was unreachable for {gone}.")
             return
         if now - (self._online_since or now) <= PING_SILENCE_S:
             return
@@ -377,6 +374,53 @@ class ThresholdEngine:
             self._fire("pings.all_dead", tokens, now,
                        title="No internet on the router",
                        body="Every pinged host is unreachable.")
+
+    def _evaluate_tunnels(self, tokens: list[dict], now: int) -> None:
+        """The router's own WireGuard tunnels. An old handshake alone
+        does not mean much: a tunnel nobody uses has one too. It is down
+        when the router keeps sending into it and gets no handshake.
+        A tunnel that was switched off is not in the list: whoever did
+        that knows."""
+        peers = tunnels.peers()
+        if peers is None:
+            return
+        found: dict[str, tuple[int, int]] = {}
+        for p in peers:
+            # Without an address it waits for others to connect, as the
+            # router's own VPN server does for phones that come and go.
+            if p["endpoint"] and not p["interface"].startswith("wgserver"):
+                handshake, sent = found.get(p["interface"], (0, 0))
+                found[p["interface"]] = (max(handshake, p["handshake"]),
+                                         sent + p["tx"])
+        self._tunnels = {i: t for i, t in self._tunnels.items() if i in found}
+        for interface, (handshake, sent) in found.items():
+            t = self._tunnels.setdefault(interface, {
+                "since": now, "tx": sent, "sent_at": 0, "silent": 0,
+                "down": False})
+            if sent != t["tx"]:
+                t["tx"], t["sent_at"] = sent, now
+            heard = max(handshake, t["since"], self._online_since or 0)
+            if handshake and now - handshake <= TUNNEL_UP_S:
+                t["silent"] = 0
+                if t["down"]:
+                    t["down"] = False
+                    self._end("vpn.up", tokens, now,
+                              title="VPN connected",
+                              body=f"{_tunnel_name(interface)} is up again.",
+                              about=interface)
+            elif now - heard > TUNNEL_DOWN_S and now - t["sent_at"] <= 60:
+                # Twice in a row: after a pause the first packets go out
+                # a moment before the new handshake is there.
+                t["silent"] += 1
+                if t["silent"] == 2 and not t["down"]:
+                    t["down"] = True
+                    self._fire("vpn.down", tokens, now,
+                               title="VPN disconnected",
+                               body=f"{_tunnel_name(interface)}: "
+                                    f"the server does not answer.",
+                               about=interface)
+            else:
+                t["silent"] = 0
 
     def _evaluate_quota(self, store, tokens: list[dict],
                         now: int) -> None:
@@ -426,20 +470,24 @@ class ThresholdEngine:
         if not clients:
             return
         fresh = set(store.unknown_clients([c["mac"] for c in clients]))
-        if not fresh:
-            return
         # The first list ever seen is the starting point, not news.
-        seeded = store.get_meta("clients_seeded") == "1"
-        store.remember_clients(sorted(fresh), now)
-        if not seeded:
+        if store.get_meta("clients_seeded") != "1":
+            store.remember_clients(sorted(fresh), now)
             store.set_meta("clients_seeded", "1")
             return
+        # One that has left again before we looked stays unknown: it is
+        # news when it comes back.
         new = [c for c in clients if c["mac"] in fresh and c["online"]]
-        if len(new) > 3:
-            self._fire("client.new", tokens, now,
-                       title="New devices on the network",
-                       body=f"{len(new)} devices joined for the "
-                            f"first time.")
+        if new:
+            store.remember_clients(sorted(c["mac"] for c in new), now)
+        room = self._room("client.new", now)
+        count = self._untold["client.new"] + len(new)
+        if count > min(3, room) or count > len(new):
+            if self._tell_number("client.new", count, room):
+                self._fire("client.new", tokens, now,
+                           title="New devices on the network",
+                           body=f"{count} device{'s' if count > 1 else ''} "
+                                f"joined for the first time.")
             return
         for c in new:
             name = _device_name(c["name"])
@@ -453,210 +501,155 @@ class ThresholdEngine:
         # On GL.iNet 4.x firmware (Mudi 7, Slate 7) smsd writes
         # fresh SMS only into `incoming/`; the `sms_manager`
         # daemon archives them into `storage/` lazily - typically
-        # only when the user reads them in the web UI. Looking
-        # at `storage/` alone misses every fresh SMS, so we union
-        # both dirs and prefer `storage/` on filename collisions
-        # (canonical post-archive copy).
-        file_dirs: dict[str, str] = {}
-        for d in ("/etc/spool/sms/storage", "/etc/spool/sms/incoming"):
+        # only when the user reads them in the web UI.
+        found: dict[str, tuple[float, str]] = {}
+        for folder in SMS_FOLDERS:
             try:
-                for n in os.listdir(d):
-                    # `storage/` walked first → keep that path; only
-                    # write the `incoming/` entry if the name isn't
-                    # already known.
-                    if n not in file_dirs:
-                        file_dirs[n] = d
-            except (FileNotFoundError, OSError):
-                continue
-        if not file_dirs:
+                for f in os.scandir(folder):
+                    found[f.name] = (f.stat().st_mtime, folder)
+            except OSError:
+                continue        # no such folder, or a file just moved
+        # A file that moves between the two while we look is in neither
+        # list. Those of the check before are still known.
+        known = None if self._sms is None else self._sms | self._sms_before
+        self._sms_before = self._sms or set()
+        self._sms = set(found)
+        if known is None:
             return
-        files = set(file_dirs.keys())
-        # First tick after daemon start - seed the seen-set with
-        # whatever's already there. Without this, each fresh start
-        # would re-push every existing inbox message.
-        if self.seen_sms is None:
-            self.seen_sms = files
-            return
-        new_files = files - self.seen_sms
-        # Replace early so a parse-failure path doesn't leak the
-        # arrival back into the diff next tick.
-        self.seen_sms = files
-        if not new_files:
-            return
-        # Newest mtime first so a backlog of N drops the most
-        # recent at the top of the user's notification stack.
-        ordered = sorted(
-            new_files,
-            key=lambda n: os.path.getmtime(f"{file_dirs[n]}/{n}"),
-            reverse=False)
-        for name in ordered:
-            sender, body, slot = _read_sms_brief(name, file_dirs[name])
-            if not body:
-                continue
-            title = sender or "SMS"
+        messages = []
+        for name in sorted(set(found) - known, key=found.get):
+            written, folder = found[name]
+            sender, body, slot = _read_sms_brief(name, folder)
+            if body:
+                messages.append((name, sender, body, slot))
+            elif 0 <= now - written < 120:
+                self._sms.discard(name)     # still being written
+        room = self._room("sms.received", now)
+        shown = messages[:SMS_AT_ONCE]
+        if self._untold["sms.received"] or room < min(len(messages),
+                                                      SMS_AT_ONCE + 1):
+            shown = []
+        for name, sender, body, slot in shown:
+            # The sender is any word its owner likes, "Glint" too.
+            sender = _one_line(sender)[:20]
+            title = f"SMS from {sender}" if sender else "New SMS"
             if slot:
                 title = f"{title} · SIM {slot}"
             # Truncate body to ~150 chars so APNs doesn't drop
             # multi-segment messages outright. Trailing ellipsis
             # makes the cut visible.
             snippet = body if len(body) <= 150 else body[:149] + "…"
-            # Bypass `_maybe_fire`'s rising-edge logic - every new
-            # SMS file is a discrete event, no transition tracking.
-            # Cooldown still applies via _fire so a 3-in-a-row
-            # blast respects the 2-second floor.
-            # Include the spool filename as `glint.sms_id` so the
-            # app's tap-handler can scroll/select THIS exact
-            # message in Messages instead of just landing on the
-            # section's default top row. Filenames are GL.iNet's
-            # canonical id and survive the inbox→storage move
-            # (the markRead path keeps the same name).
+            # The spool filename is GL.iNet's id of a message and
+            # survives the move to storage/: a tap on the alert opens
+            # exactly this one.
             self._fire("sms.received", tokens, now,
                        title=title, body=snippet,
                        extra_payload={"glint.sms_id": name})
+        rest = self._untold["sms.received"] + len(messages) - len(shown)
+        if self._tell_number("sms.received", rest, room - len(shown)):
+            self._fire("sms.received", tokens, now, title="New SMS",
+                       body=f"{rest} {'more ' if shown else ''}new message"
+                            f"{'s' if rest > 1 else ''}.")
 
     # ---- helpers ----
 
-    def _watched_metrics(self, caps) -> list[str]:
-        out: list[str] = []
-        if caps.has_battery or caps.has_mcu:
-            out += ["battery.pct", "battery.charging"]
-        return out
+    def _room(self, event: str, now: int) -> int:
+        """How many alerts of a kind that strangers cause may go now."""
+        left, at = self._allowance.get(event, (STRANGERS_AT_ONCE, now))
+        left = min(STRANGERS_AT_ONCE,
+                   left + max(0, now - at) / STRANGERS_EVERY_S)
+        self._allowance[event] = (left, now)
+        return int(left)
 
-    def _maybe_fire(self, event: str, condition: bool,
-                    tokens: list[dict], now: int,
-                    title: str, body: str) -> None:
-        """Fire `event` only on the *rising edge* (false→true) so
-        we don't notify every tick while the bad state persists.
-        Tracks previous condition state in `prev_value[event]`."""
-        prev = self.prev_value.get(event, 0.0) > 0.5
-        self.prev_value[event] = 1.0 if condition else 0.0
-        if condition and not prev:
-            self._fire(event, tokens, now, title=title, body=body)
+    def _tell_number(self, event: str, count: int, room: int) -> bool:
+        """Whether `count` of them can be told in one alert now. If not,
+        they wait for the next check."""
+        self._untold[event] = 0 if room > 0 else count
+        return count > 0 and room > 0
+
+    def _withdraw(self, event: str, about: str = "") -> None:
+        """No need any more to tell what still waits for the relay."""
+        self._waiting = [a for a in self._waiting if a["key"] != event + about]
+
+    def _end(self, event: str, tokens: list[dict], now: int,
+             title: str, body: str, about: str = "") -> None:
+        """Fire the event that ends another one. If the cooldown kept
+        the beginning from the phones, the end only goes to the
+        journal."""
+        begun = _ENDS[event]
+        self._withdraw(begun, about)
+        self._fire(event, tokens if begun + about in self._told else [], now,
+                   title=title, body=body, about=about)
 
     def _fire(self, event: str, tokens: list[dict], now: int,
               title: str, body: str,
-              extra_payload: dict | None = None) -> None:
-        # Log every threshold-fire to syslog under the [glintd]
-        # tag. The iOS Logs page (Glint daemon category) reads
-        # `logread` over SSH and surfaces these so the user can
-        # eyeball what the daemon decided to push and when -
-        # useful for both "did my SIM really switch?" and
-        # debugging cooldown / dedup decisions. We log even when
-        # the cooldown gate below suppresses the actual push, so
-        # the trace shows attempts too.
-        print(f"[glintd] event {event}: {title} - {body}",
+              extra_payload: dict | None = None, about: str = "") -> None:
+        """`about` is what the event is about when there can be several of
+        them, such as tunnels."""
+        key = event + about
+        # Every event goes to syslog: the app's Logs page reads
+        # `logread` and shows what the daemon decided and when. Whoever
+        # else reads the log must not get the SMS with it.
+        private = event.startswith("sms.")
+        print(f"[glintd] event {event}: "
+              + ("(not logged)" if private else f"{title} - {body}"),
               flush=True)
         # Before the cooldown: that only limits how often a phone
         # buzzes. A failed write must not cost the push.
-        if not event.startswith("sms.") and self._store is not None:
+        if not private and self._store is not None:
             try:
                 self._store.add_event(event, title, body, now)
             except Exception as e:
                 print(f"[glintd] journal write failed: {e}", flush=True)
-        # No startup-grace gate here. We had one briefly to mask
-        # `pings.all_dead` false-positives on the first tick after
-        # restart (prev_value is empty, the snapshot's pings rows
-        # are stale, and "no recent samples" reads as "all dead"),
-        # but it was swallowing legitimate user-triggered events
-        # too - e.g. the user plugs in seconds after a daemon
-        # restart and the resulting `battery.charging` transition
-        # gets eaten while `prev_value` updates anyway, leaving no
-        # rising edge for the next tick to catch. The relay client
-        # already caps every HTTP attempt at TIMEOUT_S via
-        # `socket.setdefaulttimeout`, so a stray false-positive
-        # push costs ~6 s of latency in the worst case rather
-        # than wedging the tick loop. Any single false-positive
-        # also self-suppresses on the next tick because the rules
-        # are rising-edge.
-        cooldown = COOLDOWN_S.get(event, 300)
-        last = self.last_fire.get(event, 0)
-        if now - last < cooldown:
+        self._told.discard(key)
+        if now - self.last_fire.get(event, 0) < COOLDOWN_S.get(event, 300):
             return
-        # Group tokens by (platform, bundle_id) so we send one
-        # batched request per cohort. Relay forwards each token
-        # to APNs with appropriate topic. Tokens whose user has
-        # muted this event are silently skipped - daemon-side
-        # filter so the relay never sees them and APNs delivery
-        # quotas don't tick on muted events.
-        # Cohort by (platform, bundle, environment) - tokens
-        # bound to sandbox APNs (dev-cert) and tokens bound to
-        # production APNs (release-cert) must travel in separate
-        # requests; the relay picks the APNs host per request.
-        cohorts: dict[tuple[str, str, str], list[str]] = {}
-        for t in tokens:
-            disabled = t.get("disabled_events") or set()
-            if event in disabled:
-                continue
-            plat = t.get("platform", "ios")
-            bid = t.get("bundle_id", "com.nakitel.glint.ios")
-            env = t.get("environment", "production")
-            cohorts.setdefault((plat, bid, env), []).append(t["token"])
-        if not cohorts:
-            # All recipients muted this event. Still set last_fire
-            # so the cooldown applies - otherwise next-tick we'd
-            # re-evaluate the threshold and try to fire again.
-            self.last_fire[event] = now
-            return
-        # Routing hint for the iOS app's tap-handler. Maps event
-        # families to a sidebar section so a tap on the banner
-        # lands the user where they'd want to look - SMS goes to
-        # Messages, anything WAN/battery/SIM/VPN goes to the
-        # dashboard where the relevant tile already shows fresh
-        # state. The iOS handler validates the value against the
-        # user's entitlement and falls back to the dashboard when
-        # the section is Pro-gated for a Free user.
-        target = "dashboard"
-        if event.startswith("sms."):
-            target = "messages"
-        # Merge caller-supplied extras into the APNs payload. We
-        # use this for routing hints that are too specific for a
-        # boolean / enum (e.g. `glint.sms_id` so a tap on an SMS
-        # banner scrolls Messages to that exact row instead of
-        # the section's default selection). Keys are prefixed with
-        # `glint.` by convention to keep the namespace clean and
-        # avoid colliding with Apple's reserved `aps` keys.
+        self.last_fire[event] = now
+        self._told.add(key)
+        if event in self._allowance:
+            left, at = self._allowance[event]
+            self._allowance[event] = (left - 1, at)
         payload: dict[str, object] = {
             "aps": {
                 "alert": {"title": title, "body": body},
                 "sound": "default",
             },
-            "glint.target": target,
+            # Where a tap on the alert leads. The app checks it against
+            # what the user has access to.
+            "glint.target": "messages" if private else "dashboard",
+            # Which router, for a phone that knows several.
+            "glint.router_id": router_id() or "",
+            **(extra_payload or {}),
         }
-        if extra_payload:
-            for k, v in extra_payload.items():
-                payload[k] = v
-        invalid: list[str] = []
-        for (plat, bid, env), toks in cohorts.items():
-            _ok, dead = push(
-                tokens=toks,
-                platform=plat,
-                bundle_id=bid,
-                event=event,
-                payload=payload,
-                environment=env,
-            )
-            invalid.extend(dead)
-        self.last_fire[event] = now
-        if invalid and self._store is not None:
-            # Per-event APNs feedback: relay tells us which tokens
-            # came back 410 / "Unregistered" / "BadDeviceToken",
-            # we drop those rows immediately. Without this the
-            # daemon would re-fire to dead tokens on every event
-            # (cheap server-side at the relay, but eats Apple's
-            # per-router quota and shows up as wasted work in
-            # logs). Deletes happen in one statement bounded by
-            # the cohort size (≤ 50), so no need for chunking.
-            try:
-                placeholders = ",".join("?" for _ in invalid)
-                self._store.conn.execute(
-                    f"DELETE FROM push_tokens WHERE token IN "
-                    f"({placeholders})",
-                    invalid)
-                print(f"[glintd] pruned {len(invalid)} APNs-rejected "
-                      f"token(s) after event {event!r}", flush=True)
-            except Exception as e:
-                print(f"[glintd] APNs-feedback prune failed: {e}",
-                      flush=True)
+        for cohort, toks in recipients.batches(tokens, event).items():
+            # Behind those that wait already, to keep the order.
+            self._waiting.append({
+                "event": event, "key": key, "cohort": cohort, "tokens": toks,
+                "payload": payload, "until": now + RETRY_FOR_S, "ticket": {}})
+        self._waiting = self._waiting[-RETRY_KEEP:]
+        if time.monotonic() >= self._no_try_before:
+            self.send_waiting()
+
+    def _send(self, alert: dict) -> bool:
+        """False when the alert has not left the router."""
+        platform, bundle_id, environment = alert["cohort"]
+        delivered, dead = push(
+            tokens=alert["tokens"], platform=platform, bundle_id=bundle_id,
+            event=alert["event"], payload=alert["payload"],
+            environment=environment, ticket=alert["ticket"])
+        if self._store is not None:
+            recipients.forget(self._store, dead, f"event {alert['event']}")
+        return delivered is not None
+
+    def send_waiting(self) -> None:
+        """Called for every new alert, and when the relay was reached."""
+        now = int(time.time())
+        while self._waiting:
+            if now <= self._waiting[0]["until"] \
+                    and not self._send(self._waiting[0]):
+                self._no_try_before = time.monotonic() + 10
+                return
+            self._waiting.pop(0)
 
 
 def _duration(seconds: int) -> str:
@@ -669,22 +662,19 @@ def _duration(seconds: int) -> str:
     return f"{hours} h {minutes} min" if minutes else f"{hours} h"
 
 
-def _default_route_dev() -> str | None:
-    """Interface behind the default IPv4 route; "" when there is no
-    such route, None when the check itself failed."""
+def _router_uptime() -> float | None:
     try:
-        r = subprocess.run(
-            ["ip", "-4", "route", "show", "default"],
-            capture_output=True, text=True, timeout=2.0)
-    except (OSError, subprocess.TimeoutExpired):
+        with open("/proc/uptime") as f:
+            return float(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
         return None
-    if r.returncode != 0:
-        return None
-    for line in r.stdout.splitlines():
-        parts = line.split()
-        if "dev" in parts[:-1]:
-            return parts[parts.index("dev") + 1]
-    return ""
+
+
+def _tunnel_name(interface: str) -> str:
+    """As on the VPN page of the router's web admin."""
+    _, rules = LiveActivityUpdater().route_rules()
+    return next((r["name"] for r in rules
+                 if r.get("via") == interface and r.get("name")), interface)
 
 
 def _ubus(obj: str, method: str, args: str = "{}") -> dict:
@@ -728,6 +718,11 @@ def _sim_quotas() -> list[tuple[int, int, int]]:
         if slot in limits:
             out.append((slot, used, limits[slot]))
     return sorted(out)
+
+
+def _one_line(text: str) -> str:
+    return " ".join("".join(ch if ch.isprintable() else " "
+                            for ch in text).split())
 
 
 DEVICE_NAME_MAX = 32
@@ -779,97 +774,16 @@ def _clients_now() -> list[dict]:
     return out
 
 
-def _active_sim_now() -> tuple[str, str | None] | None:
-    """Active SIM slot id + carrier name from `cellular.network info`
-    cross-referenced with `cellular.sim status`. Returns None when
-    the modem is offline or the ubus call errors. The carrier name
-    is whatever the SIM provisioned in its EF_SPN file (e.g.
-    "Vodafone UA"). The slot id is "1" / "2" - same shape the
-    signal collector emits.
-
-    Same data source liveactivity uses; the two could share a
-    helper, but threshold ticks already shell out for pings, an
-    extra ubus pair is in the noise."""
-    try:
-        r = subprocess.run(
-            ["ubus", "call", "cellular.network", "info", "{}"],
-            capture_output=True, text=True, timeout=2.0)
-        if r.returncode != 0 or not r.stdout.strip():
-            return None
-        info = json.loads(r.stdout)
-    except (OSError, subprocess.TimeoutExpired, ValueError):
-        return None
-    # Detect active slot: GL.iNet's cellular.network info doesn't
-    # actually emit `active` / `default` fields on a Mudi 7
-    # (firmware 4.8.x). The reliable signal is "this slot's modem
-    # has an `ipv4.ip` assigned" - that means it's the one
-    # currently carrying cellular data. Earlier code only looked
-    # at non-existent flags and always returned None, so
-    # sim.switched never fired.
-    active_slot: str | None = None
-    if isinstance(info, dict):
-        nets = info.get("networks")
-        if isinstance(nets, list):
-            for n in nets:
-                if not isinstance(n, dict):
-                    continue
-                slot = n.get("slot")
-                if slot is None:
-                    continue
-                # Belt-and-braces: still honour explicit
-                # active/default if firmware ever provides them,
-                # but fall through to ipv4-presence when not.
-                if (n.get("active") in (True, 1, "1", "true")
-                        or n.get("default") in (True, 1, "1", "true")):
-                    active_slot = str(slot)
-                    break
-                ipv4 = n.get("ipv4")
-                if isinstance(ipv4, dict) and ipv4.get("ip"):
-                    active_slot = str(slot)
-                    break
-    if active_slot is None:
-        return None
-    carrier: str | None = None
-    try:
-        r = subprocess.run(
-            ["ubus", "call", "cellular.sim", "status", "{}"],
-            capture_output=True, text=True, timeout=2.0)
-        if r.returncode == 0 and r.stdout.strip():
-            sim = json.loads(r.stdout)
-            if isinstance(sim, dict):
-                slots = sim.get("sims")
-                if isinstance(slots, list):
-                    for s in slots:
-                        if (isinstance(s, dict)
-                                and str(s.get("slot")) == active_slot):
-                            # GL.iNet's actual key is `carrier`;
-                            # other firmwares used `operator` /
-                            # `name` / `provider` so we still try
-                            # those as fallbacks.
-                            carrier = (s.get("carrier")
-                                       or s.get("operator")
-                                       or s.get("name")
-                                       or s.get("provider"))
-                            break
-    except (OSError, subprocess.TimeoutExpired, ValueError):
-        pass
-    return active_slot, carrier
+SMS_FOLDERS = ("/etc/spool/sms/incoming", "/etc/spool/sms/storage")
 
 
-def _read_sms_brief(name: str,
-                    directory: str = "/etc/spool/sms/storage"
+def _read_sms_brief(name: str, directory: str
                     ) -> tuple[str, str, int | None]:
     """Pull (sender, body, slot) out of one smstools file.
     Same RFC822-ish parse the iOS / Mac client does - header/body
     split on the first blank line, UCS2 bodies decoded as
     UTF-16BE. Returns ("", "", None) on any parse failure so the
     caller can decide to skip the notification.
-
-    `directory` is whichever spool dir the caller located the
-    file in - `storage/` for archived messages, `incoming/` for
-    fresh ones on GL.iNet 4.x where sms_manager hasn't archived
-    them yet. Defaulting to `storage/` keeps the previous public
-    surface for any callers that haven't been updated.
     """
     path = f"{directory}/{name}"
     try:

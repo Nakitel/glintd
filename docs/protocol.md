@@ -1,7 +1,7 @@
 # glintd ↔ Glint app protocol
 
 Stable wire contract between the Glint companion app (iOS / iPadOS
-/ macOS) and the glintd daemon running on a GL.iNet router.
+/ macOS / Android) and the glintd daemon running on a GL.iNet router.
 Versioning is per-feature, not per-daemon-version: the app
 discovers capabilities at connect time and gates UI/code paths on
 the feature map returned by `ping`.
@@ -20,7 +20,7 @@ app can render them inline instead of treating the call as a
 crash.
 
 The same methods are reachable on the router CLI as
-`glintd-rpc <method> [args-json]` for debugging.
+`/etc/glintd/glintd-rpc.sh <method> [args-json]` for debugging.
 
 ## Compatibility rules
 
@@ -121,7 +121,7 @@ daemon promises to honour. The Swift side mirrors this in
 | `snapshot_polling` | 0.6.0 | `get_snapshot` returns latest sample of every metric in one round-trip. | **stable** |
 | `snapshot_stream` | 0.6.0 | `stream_snapshots` CLI - newline-delimited JSON push over SSH. | **stable** |
 | `history_internet` | 0.6.0 | `get_internet_history` returns iface kind + latency timeline. | **stable** |
-| `ping_loss` | 0.9.0 (planned) | Daemon-side packet-loss collector; loss field added to ping samples. | reserved |
+| `ping_loss` | 0.6.0 | Daemon-side packet loss: `internet.loss_pct`, and `loss_pct` in `get_internet_history`. | **stable** |
 | `event_journal` | 1.1.0 | `get_events` returns the last alerts the daemon raised, newest first. | **stable** |
 | `history_batch` | 1.1.0 | `get_histories` returns several series in one reply. | **stable** |
 | `throughput_saturation` | 0.6.0 | Client-side saturation banner using daemon's RX/TX + ping data. Daemon flag is informational. | **stable** |
@@ -138,7 +138,7 @@ Opened directly via SSH `exec`, not through the ubus dispatcher
 companion app calls it with:
 
 ```
-/etc/glintd/glintd-rpc.sh stream_snapshots '{}'
+/etc/glintd/glintd-rpc.sh stream_snapshots '{"client": "<id>"}'
 ```
 
 (direct `python3 -m glintd.rpc.cli` works only when PYTHONPATH
@@ -162,10 +162,15 @@ Output is newline-delimited JSON. Each line is one of:
 Optional arg `{"metrics": [...]}` filters by metric name (same
 semantics as `get_snapshot`).
 
-The stream runs until stdout closes. The app's CitadelTransport
-maps the SSH channel close to a SIGHUP on the remote process, so
-cancelling the consumer task on the iOS side cleanly terminates
-the daemon-side loop within one tick (1 s).
+`client` (since 1.1.6) is an id the app makes up once per
+installation, letters and digits. A new stream ends the ones that the
+same client left behind, and only those: dropbear can keep the channel
+of a reader that is gone, and the writer never notices. Apps that send
+none (before 1.2.9) count as one client together.
+
+The stream runs until stdout closes. Since 1.1.6 the stream of a client
+that sends an id also ends after 10 minutes, with exit code 0, and the
+app opens the next one.
 
 Gated by the `snapshot_stream` feature flag. Older daemons that
 don't ship `stream_snapshots` reject the exec with "method not
@@ -196,7 +201,31 @@ Gated by `history_batch`. Call it through `glintd-rpc.sh`: after a
 self-update the daemon has the method before rpcd has re-read its
 method list.
 
-## Live Activity content state
+## Alerts
+
+Next to Apple's `aps`, an alert carries:
+
+```json
+{"aps": {"alert": {"title": "...", "body": "..."}, "sound": "default"},
+ "glint.target": "dashboard",
+ "glint.router_id": "<32 hex digits>"}
+```
+
+`glint.target` is the screen a tap opens: `dashboard` or `messages`.
+`glint.router_id`, since 1.1.6, is the router the alert is about, as in
+the reply to `ping`, for phones that know several.
+
+An alert that cannot be sent (often the very reason for it: the
+internet is down) waits for up to 15 min and is sent once the relay
+answers. When no answer comes, the router sends the same signed request
+again, so that the relay can refuse it if the first one did arrive.
+
+## Live Activity updates
+
+Sent as `la.update` (the relay gives Apple priority 10) when the
+status, the uplink, the tunnel or the charging changed, and about every
+4 min. In between, since 1.1.6, as `la.refresh` with priority 5: iOS
+allows only so many urgent updates an hour, and drops the rest.
 
 | Field | Meaning |
 |---|---|
@@ -205,7 +234,9 @@ method list.
 
 ## `widget.snapshot` push
 
-Silent push with the state under `glint.snapshot`. Sent every 5 min
+Silent push with the state under `glint.snapshot`, to iOS and macOS
+and, since 1.1.5, to Android (there `glint.snapshot` is a string with
+the JSON, as FCM data holds only strings). Sent every 5 min
 on charge and 15 min on battery when something changed, and earlier
 (the route is looked at every 30 s, pushes at least 120 s apart) when
 the uplink, the SIM or the way out changes. Besides what the Live
@@ -218,6 +249,10 @@ Activity shows it carries, since 1.1.0:
 | `activeSim` | The connected SIM slot, else the one the modem is set to. |
 | `exitTunnel` | Interface of the tunnel the internet goes through, `null` for none. |
 | `upTunnels` | Interfaces of every tunnel that is up. |
+| `clientsCount` | Devices online, since 1.1.3. `null` on firmware without a client list. |
+| `tunnelPingMs` | As in the Live Activity, since 1.1.5. |
+| `tunnelKillswitch` | Whether the kill switch of `exitTunnel` is on. Always `false` before 1.1.5. |
+| `batteryTempC` | Whole degrees, since 1.1.5. `null` without a battery. |
 
 ## Existing methods (pre-0.6.0, still supported)
 
@@ -229,7 +264,7 @@ unchanged.
 |---|---|
 | `get_history` | Bucketed time-series for one metric. |
 | `list_metrics` | Names of every metric the daemon collects. |
-| `register_device_token` | APNs / Live Activity token registration. |
+| `register_device_token` | APNs / Live Activity / FCM token registration. `platform` is `ios`, `macos`, `ios.liveactivity` or `android`; `fcm`, sent by old Android apps, is stored as `android` since 1.1.5. |
 | `unregister_device_token` | Mirror of register, for sign-out. |
 | `set_push_preferences` | Per-event opt-in/out for push. |
 | `get_router_credentials` | One-shot HMAC handshake material. |
@@ -244,7 +279,3 @@ unchanged.
 - **Major** (`0.x → 1.0`): contract stabilises. From 1.0 onwards,
   the rules above are load-bearing for App Store stability and
   no flag can flip back to false in a non-major release.
-
-We are at 0.6.0. The 1.0.0 cutover happens when snapshot streaming
-+ history backfill + packet loss are all shipped and live in
-production for at least one full release cycle without rollback.

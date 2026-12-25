@@ -202,11 +202,9 @@ def internet_history_handle(args: dict[str, Any]) -> dict[str, Any]:
     loss_rows = _series("internet.loss_pct")
 
     def _val(row: dict[str, Any]) -> Optional[float]:
-        # Hot rows carry `value`; warm/cool carry min/avg/max. The
-        # avg is the right representative for latency/loss buckets,
-        # and rounds back to the dominant kind code for the
-        # categorical iface series (kind rarely flips inside a
-        # single 5-min cool bucket).
+        # Hot rows carry `value`; warm/cool carry min/avg/max. For
+        # the kind of uplink all three are the most frequent code of
+        # the bucket (see Store._promote).
         v = row.get("value")
         if v is None:
             v = row.get("avg")

@@ -51,19 +51,8 @@ def cells() -> dict[int, dict]:
     """{slot: cell}. A cell has the keys `online` (this slot carries the
     connection), `carrier`, `band` ("B3", "n78"), `tech` ("LTE", "5G")
     and the indicators in `_INDICATORS`; what is not known is None."""
-    data = network_info()
-    entries: dict[int, dict] = {}
-    if isinstance(data.get("networks"), list):
-        for n in data["networks"]:
-            if isinstance(n, dict) and _int(n.get("slot")) is not None:
-                entries[_int(n["slot"])] = n
-    else:
-        for k, v in data.items():
-            if k.startswith("sim") and isinstance(v, dict) and k[3:].isdigit():
-                entries[int(k[3:])] = v
-
     out: dict[int, dict] = {}
-    for slot, n in entries.items():
+    for slot, n in _entries().items():
         cell = n.get("cell_info")
         if isinstance(cell, dict):
             found = _from_info(cell)
@@ -72,11 +61,33 @@ def cells() -> dict[int, dict]:
                                        {"bus": n["bus"], "slot": slot}, 2.0))
         else:
             found = _from_info(n)
-        ipv4 = n.get("ipv4")
-        found["online"] = bool(isinstance(ipv4, dict) and ipv4.get("ip"))
+        found["online"] = _is_online(n)
         found["carrier"] = n.get("carrier") or None
         out[slot] = found
     return out
+
+
+def online_slot() -> tuple[int, str | None] | None:
+    """The SIM that carries the mobile connection and its carrier. None
+    while there is no such connection."""
+    return next(((slot, n.get("carrier") or None)
+                 for slot, n in _entries().items() if _is_online(n)), None)
+
+
+def _entries() -> dict[int, dict]:
+    data = network_info()
+    if isinstance(data.get("networks"), list):
+        return {_int(n["slot"]): n for n in data["networks"]
+                if isinstance(n, dict) and _int(n.get("slot")) is not None}
+    return {int(k[3:]): v for k, v in data.items()
+            if k.startswith("sim") and isinstance(v, dict) and k[3:].isdigit()}
+
+
+def _is_online(entry: dict) -> bool:
+    # Mudi 7 has no field that says so; an address does.
+    ipv4 = entry.get("ipv4")
+    return (bool(isinstance(ipv4, dict) and ipv4.get("ip"))
+            or str(entry.get("status", "")).lower() in ("online", "connected"))
 
 
 _info: tuple[float, dict] | None = None

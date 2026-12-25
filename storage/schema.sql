@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS meta (
 -- on every cold start, idempotently.
 CREATE TABLE IF NOT EXISTS push_tokens (
     token       TEXT PRIMARY KEY,
-    platform    TEXT NOT NULL,    -- "ios" / "macos"
+    platform    TEXT NOT NULL,    -- "ios" / "macos" / "android" / "ios.liveactivity"
     bundle_id   TEXT NOT NULL,    -- com.nakitel.glint / .glintlite
     registered  INTEGER NOT NULL, -- unix seconds
     -- Comma-separated event ids the user has muted (e.g.
@@ -84,13 +84,4 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE TABLE IF NOT EXISTS known_clients (
     mac        TEXT PRIMARY KEY,
     first_seen INTEGER NOT NULL
-);
-
--- Existing-installs migration: adds the column if the table was
--- created by an older schema. Older sqlite returns "duplicate
--- column" if it's already there; we wrap in a no-op pragma so
--- the executescript path doesn't bail.
-CREATE TABLE IF NOT EXISTS _schema_migrations (
-    name TEXT PRIMARY KEY,
-    applied_at INTEGER NOT NULL
 );

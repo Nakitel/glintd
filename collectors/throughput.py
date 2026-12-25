@@ -13,6 +13,7 @@ Capability gating is implicit: every interface listed in
 master interface (so `phy0-ap0` etc. on GL.iNet's bridge layout).
 """
 from __future__ import annotations
+from glintd.collectors import uplink
 
 NAME = "throughput"
 INTERVAL_SEC = 15
@@ -45,14 +46,11 @@ def collect(caps) -> dict[str, float]:
             continue
         name, _, rest = line.partition(":")
         name = name.strip()
-        # `rmnet_*` is Qualcomm's modem-side iface (Mudi 7's
-        # cellular WAN appears as `rmnet_ipa0`); without it the
-        # WAN-cellular chart stays empty after history backfill.
-        # `wwan*` covers older modem families where the kernel
-        # uses generic naming.
-        if (name not in wanted and
-            not name.startswith(("br-", "wlan", "wlp", "phy0-", "phy1-",
-                                 "wwan", "rmnet_"))):
+        # Whatever the internet can come through, or the chart of a
+        # PPPoE line or a MediaTek repeater stays empty.
+        if (name not in wanted
+                and not name.startswith(("br-", "wlp", "phy0-", "phy1-"))
+                and not uplink.may_be(name)):
             continue
         cols = rest.split()
         if len(cols) < 16:

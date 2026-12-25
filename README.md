@@ -1,14 +1,14 @@
 # glintd
 
 Optional router-side daemon for [Glint](https://glint.nakitel.com), a
-macOS / iOS app that monitors GL.iNet OpenWrt routers.
+macOS / iOS / Android app that monitors GL.iNet OpenWrt routers.
 
 Glint works without it. Installing `glintd` adds:
 
 - **24 h history.** The daemon keeps a tiered SQLite ring buffer
   (15 s / 1 m / 5 m) so the app backfills graphs after gaps.
-- **Push notifications + Live Activity updates** via Glint's APNs
-  relay - WAN drop, on-battery, SIM switch, low battery.
+- **Push notifications + Live Activity updates** via Glint's
+  relay to Apple and Google - WAN drop, on-battery, SIM switch, low battery.
 
 ## Supported hardware
 
@@ -34,17 +34,25 @@ ssh root@<router> 'sh /tmp/glintd-bundle/install.sh'
 
 `install.sh` is idempotent. It will:
 
-- `opkg install` any missing deps (`python3-light`, `python3-sqlite3`,
+- check that Python has what the daemon imports, and `opkg install` it
+  if not (`python3-light`, `python3-sqlite3`,
   `python3-urllib`, `python3-openssl`, `python3-codecs`)
-- copy sources to `/etc/glintd/`
+- copy sources to `/etc/glintd/`, once the new version has loaded on
+  this router
 - write `/etc/init.d/glintd` (procd) + ubus shim at
   `/usr/libexec/rpcd/mudi.glintd` and ACL at
   `/usr/share/rpcd/acl.d/glintd.json`
 - enable + start the service
 - enable + start `rpcd` if the firmware left it off (see below)
-- verify `ubus call mudi.glintd ping` answers within 3 s
+- verify that the daemon runs and `ubus call mudi.glintd ping` answers
 
-Re-running it upgrades in place.
+Re-running it upgrades in place. If the new version does not start, the
+old one comes back.
+
+It also adds a daily check for a new version to the crontab
+(`/etc/glintd/self-update.sh`), which installs only what is signed with
+the release key: see [docs/key-rotation.md](docs/key-rotation.md). You
+can switch it off in the app.
 
 ### rpcd has to be running
 
@@ -83,28 +91,24 @@ All over `ubus` namespace `mudi.glintd` (local socket, SSH-gated):
 
 | Method                    | Args                          | Returns |
 |---------------------------|-------------------------------|---------|
-| `ping`                    | -                             | `{version, uptime, capabilities}` |
+| `ping`                    | -                             | `{version, uptime_s, router_id, capabilities, features}` |
 | `list_metrics`            | -                             | `[metric_name...]` |
 | `get_history`             | `metric, since, tier?`        | rows |
 | `register_device_token`   | `platform, token, bundle_id`  | `{router_id}` |
 | `unregister_device_token` | `token`                       | `{ok}` |
-| `set_push_threshold`      | `event, level`                | `{ok}` |
+| `set_push_preferences`    | `token, disabled_events`      | `{ok}` |
+
+More on the protocol is in [docs/protocol.md](docs/protocol.md).
 
 ## Uninstall
 
 ```sh
-[ -x /etc/init.d/glintd ] && /etc/init.d/glintd stop    2>/dev/null
-[ -x /etc/init.d/glintd ] && /etc/init.d/glintd disable 2>/dev/null
-rm -rf /etc/glintd
-rm -f  /etc/init.d/glintd
-rm -f  /usr/libexec/rpcd/mudi.glintd
-rm -f  /usr/share/rpcd/acl.d/glintd.json
-[ -f /etc/crontabs/root ] && sed -i '/glintd\/self-update\.sh/d' /etc/crontabs/root
-/etc/init.d/rpcd reload  2>/dev/null
-/etc/init.d/cron  reload 2>/dev/null || /etc/init.d/cron restart 2>/dev/null
-rm -f  /tmp/glintd.db /tmp/glintd-install.log
-rm -rf /tmp/glintd-bundle /tmp/glintd-self-update.*
+sh /etc/glintd/uninstall.sh
 ```
+
+It removes the daemon, its history and settings, the daily update check,
+and your phones from the relay. Versions before 1.1.6 do not have the
+script: update first.
 
 Installed opkg packages are left in place - other things may depend
 on them.

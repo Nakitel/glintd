@@ -13,7 +13,10 @@ or stale state.
 from __future__ import annotations
 import sys
 from glintd.rpc.context import open_store
-from glintd.apns.relay_client import push as relay_push
+from glintd.apns.recipients import batches, phones
+from glintd.apns.relay_client import push as relay_push, router_id
+
+EVENT = "router.shutting_down"
 
 
 def main() -> int:
@@ -21,28 +24,11 @@ def main() -> int:
         store = open_store()
         # The same hook runs for a reboot and when only the service is
         # stopped, so the journal line names both.
-        store.add_event("router.shutting_down", "Going offline",
+        store.add_event(EVENT, "Going offline",
                         "The router or its Glint service is stopping.")
-        cur = store.conn.execute(
-            "SELECT token, platform, bundle_id, "
-            "COALESCE(environment, 'production') AS environment, "
-            "disabled_events "
-            "FROM push_tokens")
-        rows = list(cur)
+        cohorts = batches(phones(store), EVENT)
     except Exception:
         return 0
-
-    cohorts: dict[tuple[str, str, str], list[str]] = {}
-    for r in rows:
-        csv = r["disabled_events"] or ""
-        muted = {e.strip() for e in csv.split(",") if e.strip()}
-        if "router.shutting_down" in muted:
-            continue
-        cohorts.setdefault(
-            (r["platform"], r["bundle_id"], r["environment"]),
-            []
-        ).append(r["token"])
-
     payload = {
         "aps": {
             "alert": {
@@ -52,17 +38,12 @@ def main() -> int:
             "sound": "default",
         },
         "glint.target": "dashboard",
+        "glint.router_id": router_id() or "",
     }
     for (plat, bid, env), toks in cohorts.items():
         try:
-            relay_push(
-                tokens=toks,
-                platform=plat,
-                bundle_id=bid,
-                event="router.shutting_down",
-                payload=payload,
-                environment=env,
-            )
+            relay_push(tokens=toks, platform=plat, bundle_id=bid,
+                       event=EVENT, payload=payload, environment=env)
         except Exception:
             # Best-effort - if relay is unreachable we just exit.
             pass

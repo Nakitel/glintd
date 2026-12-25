@@ -11,7 +11,7 @@ import unittest
 from unittest import mock
 
 from glintd.apns import liveactivity
-from glintd.collectors import battery, pings, signal
+from glintd.collectors import battery, pings, signal, uplink
 from glintd.storage import store as store_mod
 from glintd.storage.store import Store
 
@@ -57,7 +57,7 @@ class ContentState(unittest.TestCase):
         self.addCleanup(self.store.conn.close)
         self.la = liveactivity.LiveActivityUpdater()
         self.dev, self.ubus = "rmnet_data0", ubus_410
-        self.internet, self.on = "0", "1"
+        self.internet, self.on, self.more_rules = "0", "1", ""
         self.up = ["wgclient2", "wgclient1"]
         self.table = "default dev wgclient1 table 1001 proto static"
         self.replies = {None: ("198.51.100.7", "Kyiv", "UA"),
@@ -65,7 +65,7 @@ class ContentState(unittest.TestCase):
         self.asked = []
         for target, name, fake in (
                 (signal, "_info", None),
-                (liveactivity, "_default_route_dev", lambda: self.dev),
+                (uplink, "default_route_dev", lambda: self.dev),
                 (signal, "_ubus", lambda *a: self.ubus(*a)),
                 (self.la, "_run", self.run_command)):
             p = mock.patch.object(target, name, fake)
@@ -79,7 +79,8 @@ class ContentState(unittest.TestCase):
                 f"{i}\tkey\tpsk\t{i}.example:51820\t0.0.0.0/0\t{now - 20}\t1\t2\t25\n"
                 for i in self.up)
         if cmd[0] == "uci":
-            return 0, RULES.format(on=self.on, internet=self.internet)
+            return 0, RULES.format(
+                on=self.on, internet=self.internet) + self.more_rules
         if cmd[0] == "ip":
             return 0, "blackhole default table 1002\n" + self.table
         tunnel = cmd[cmd.index("--interface") + 1] if "--interface" in cmd else None
@@ -114,6 +115,14 @@ class ContentState(unittest.TestCase):
         self.assertFalse(self.state()["throughVPN"])
         self.table, self.on = "default dev wgclient1 table 1001", "0"
         self.assertFalse(self.state()["throughVPN"])
+
+    def test_kill_switch_of_the_tunnel_asked_about(self):
+        self.assertFalse(self.la.kill_switch("wgclient1"))
+        self.more_rules = "\nroute_policy.@rule[1].killswitch='1'\n"
+        self.assertFalse(self.la.kill_switch("wgclient1"), "the rule is off")
+        self.internet = "1"
+        self.assertTrue(self.la.kill_switch("wgclient1"))
+        self.assertFalse(self.la.kill_switch("wgclient2"))
 
     def test_older_firmware_puts_the_tunnel_in_the_main_route(self):
         self.dev = "wgclient1"
@@ -191,10 +200,27 @@ class ContentState(unittest.TestCase):
              mock.patch.object(liveactivity, "token_cohorts", lambda *a: cohorts), \
              mock.patch.object(pings, "through", {"wgclient1": 83}.get):
             for self.internet in "01":
-                self.la.last_push_at = 0
+                self.la.next_push = 0
                 self.la.tick(self.store, CAPS)
         self.assertEqual([(s["firstPingMs"], s["tunnelPingMs"]) for s in sent],
                          [(40, None), (40, 83)])
+
+    def test_urgent_only_when_something_changed_or_every_fourth_minute(self):
+        clock, events = [1000.0], []
+        cohorts = {("ios.liveactivity", "com.nakitel.glint", "production"): ["t"]}
+        self.put("pings.a.rtt_ms", 40, ago=0)
+        with mock.patch.object(liveactivity, "relay_push",
+                               lambda **kw: events.append(kw["event"]) or (True, [])), \
+             mock.patch.object(liveactivity, "token_cohorts", lambda *a: cohorts), \
+             mock.patch.object(liveactivity.time, "monotonic", lambda: clock[0]):
+            for second in range(8 * 60):
+                if second == 300:
+                    self.dev = "eth0"
+                self.la.tick(self.store, CAPS)
+                clock[0] += 1
+        self.assertEqual([e == "la.update" for e in events],
+                         [True, False, False, False, True, True, False, False])
+        self.assertEqual(set(events), {"la.update", "la.refresh"})
 
     def test_battery(self):
         self.put("battery.pct", 50)

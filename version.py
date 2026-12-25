@@ -17,7 +17,7 @@ integers; don't introduce build suffixes (`0.2.0+abc`) or
 pre-releases (`0.2.0-rc1`) without updating the comparator on
 the app side.
 """
-VERSION = "1.1.4"
+VERSION = "1.1.6"
 
 # Protocol features this daemon implements. Returned in the
 # ping reply under "features" so the app can branch on what is
@@ -25,7 +25,7 @@ VERSION = "1.1.4"
 # unsupported, so removing a feature is silent-degrade (no
 # client crashes) - additive only is the rule.
 #
-# Stable contract documented in `docs/glintd-protocol.md`. Once
+# Stable contract documented in `docs/protocol.md`. Once
 # a feature key is shipped here, the key + semantics never
 # change; only new keys get added. Spelled lower_snake_case to
 # match the rest of the wire format.

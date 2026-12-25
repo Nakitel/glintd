@@ -3,7 +3,9 @@
     python3 -m unittest discover -s glintd/tests -t .
 """
 import http.server
+import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -16,7 +18,7 @@ from unittest import mock
 from glintd import daemon
 from glintd.apns import relay_client, snapshot_pusher
 from glintd.collectors import internet, pings, throughput
-from glintd.rpc import server
+from glintd.rpc import context, server
 from glintd.storage import store as store_mod
 from glintd.storage.store import Store
 
@@ -62,6 +64,20 @@ class History(Temp):
         self.assertEqual((row["min"], row["max"]), (10, 100))
         self.assertAlmostEqual(row["avg"], 14.5)
 
+    def test_the_kind_of_uplink_is_one_of_those_there_were(self):
+        kind = internet._KIND_CODE
+        self.patch(store_mod, "HOT_KEEP_S", 10 ** 9)
+        clock = [self.START + 600]
+        self.patch(store_mod.time, "time", lambda: clock[0])
+        minute = [kind["ethernet"]] * 3 + [kind["cellular_sim1"]]
+        for n in range(20):
+            self.store.write_hot({"internet.kind": minute[n % 4]},
+                                 self.START + n * 15)
+        self.store.roll()
+        for tier in ("warm", "cool"):
+            self.assertEqual({r["avg"] for r in self.store.query(
+                "internet.kind", 0, tier)}, {float(kind["ethernet"])}, tier)
+
     def test_no_bucket_is_missing(self):
         self.run_for(8, float)
         for tier, step in (("warm", 60), ("cool", 300)):
@@ -89,11 +105,21 @@ class History(Temp):
                          [(5.0,)])
         self.assertEqual(sorted(f for f in os.listdir(self.dir)
                                 if f.startswith("copy")), ["copy.db"])
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
+    def test_new_devices_do_not_push_the_rest_out_of_the_journal(self):
+        self.store.add_event("wan.lost", "t", "b")
+        for i in range(store_mod.EVENTS_KEEP + 5):
+            self.store.add_event("client.new", "t", str(i))
+        rows = self.store.recent_events(1000)
+        self.assertEqual(rows[-1]["event"], "wan.lost")
+        self.assertEqual(len(rows), store_mod.CLIENT_EVENTS_KEEP + 1)
 
 
 class Start(Temp):
     def start(self):
         self.patch(daemon, "DEFAULT_DB", os.path.join(self.dir, "live.db"))
+        self.patch(daemon, "OLD_DB", os.path.join(self.dir, "old.db"))
         self.patch(daemon, "SNAPSHOT_PATH", os.path.join(self.dir, "flash.db"))
         self.patch(daemon, "detect", lambda: types.SimpleNamespace(
             to_json=lambda: "{}", model="x", firmware_version="x"))
@@ -103,25 +129,185 @@ class Start(Temp):
         return d
 
     def phones(self, d):
-        return d.store.conn.execute(
-            "SELECT COUNT(*) FROM push_tokens").fetchone()[0]
+        return [r["token"] for r in d.store.conn.execute(
+            "SELECT token FROM push_tokens ORDER BY token")]
 
-    def test_phones_survive_a_restart_but_not_a_reboot(self):
+    def reboot(self):
+        for name in os.listdir(self.dir):
+            if name.startswith("live.db"):
+                os.remove(os.path.join(self.dir, name))
+
+    def add_phones(self, d, *rows):
+        d.store.conn.executemany(
+            "INSERT INTO push_tokens(token, platform, bundle_id, registered, "
+            "environment) VALUES(?, ?, 'b', ?, ?)",
+            [(t, p, int(store_mod.time.time()), e) for t, p, e in rows])
+
+    def test_history_moves_over_from_the_old_place(self):
+        old = store_mod.Store(os.path.join(self.dir, "old.db"), SCHEMA)
+        old.write_hot({"m": 5})             # still in the WAL
+        old.set_meta("boot_ts", "1")
+        shutil.copy(old.path, old.path + ".copy")
+        shutil.copy(old.path + "-wal", old.path + ".copy-wal")
+        old.conn.close()
+        for suffix in ("", "-wal"):
+            os.replace(old.path + ".copy" + suffix, old.path + suffix)
         d = self.start()
-        d.store.conn.execute("INSERT INTO push_tokens(token, platform, "
-                             "bundle_id, registered) VALUES('t','ios','b',1)")
+        self.assertEqual(d.store.latest_per_metric()["m"][1], 5)
+        self.assertEqual([f for f in os.listdir(self.dir)
+                          if f.startswith("old.db")], [])
+
+    def test_database_of_somebody_else_is_not_taken_over(self):
+        real = os.path.join(self.dir, "planted")
+        store_mod.Store(real, SCHEMA).conn.close()
+        c = sqlite3.connect(real)
+        c.execute("INSERT INTO meta(key, value) VALUES('boot_ts', '1')")
+        c.execute("INSERT INTO push_tokens(token, platform, bundle_id, "
+                  "registered, environment) VALUES('evil','ios','b',1,'production')")
+        c.commit()
+        c.close()
+        os.symlink(real, os.path.join(self.dir, "old.db"))
+        d = self.start()
+        self.assertEqual(self.phones(d), [])
+        self.assertFalse(os.path.lexists(os.path.join(self.dir, "old.db")))
+
+    def test_phones_survive_a_restart_and_a_reboot(self):
+        d = self.start()
+        self.add_phones(d, ("a", "android", None), ("i", "ios", "production"),
+                        ("old", "ios", None))
         d.store.write_hot({"m": 1})
         d._flush_snapshot()
         d.store.write_hot({"later": 1})
         d.store.conn.close()
         again = self.start()
-        self.assertEqual(self.phones(again), 1)
+        self.assertEqual(self.phones(again), ["a", "i", "old"])
         self.assertEqual(again.store.list_metrics(), ["later", "m"])
         again.store.conn.close()
-        os.remove(os.path.join(self.dir, "live.db"))
+        self.reboot()
         after_reboot = self.start()
-        self.assertEqual(self.phones(after_reboot), 0)
+        self.assertEqual(self.phones(after_reboot), ["a", "i"],
+                         "nobody knows where to send the oldest one's")
         self.assertEqual(after_reboot.store.list_metrics(), ["m"])
+
+    def test_a_request_before_the_daemon_does_not_hide_the_snapshot(self):
+        d = self.start()
+        d.store.write_hot({"m": 1})
+        d._flush_snapshot()
+        d.store.conn.close()
+        self.reboot()
+        live = os.path.join(self.dir, "live.db")
+        for name, value in (("DEFAULT_DB", live),
+                            ("SNAPSHOT_PATH", os.path.join(self.dir, "flash.db")),
+                            ("SCHEMA_PATH", SCHEMA)):
+            self.patch(context, name, value)
+        early = context.open_store()
+        self.assertEqual(early.list_metrics(), ["m"])
+        self.add_phones(types.SimpleNamespace(store=early),
+                        ("new", "ios", "production"))
+        early.conn.close()
+        d = self.start()
+        self.assertEqual(self.phones(d), ["new"], "registered before the daemon")
+        self.assertEqual(d.store.list_metrics(), ["m"])
+
+    def test_the_time_switched_off_does_not_count_for_a_phone(self):
+        d = self.start()
+        self.add_phones(d, ("a", "ios", "production"))
+        d._flush_snapshot()
+        d.store.conn.close()
+        self.reboot()
+        flash = os.path.join(self.dir, "flash.db")
+        month_ago = store_mod.time.time() - 30 * 86400
+        os.utime(flash, (month_ago, month_ago))
+        c = sqlite3.connect(flash)
+        c.execute("UPDATE push_tokens SET registered = ?", (int(month_ago) - 60,))
+        c.commit()
+        c.close()
+        os.utime(flash, (month_ago, month_ago))
+        row = self.start().store.conn.execute(
+            "SELECT registered FROM push_tokens").fetchone()
+        self.assertAlmostEqual(row["registered"], store_mod.time.time() - 60,
+                               delta=5)
+
+    def test_the_installer_is_told_after_the_first_round(self):
+        d = self.start()
+        ready = os.path.join(self.dir, "ready")
+        self.patch(daemon, "READY_PATH", ready)
+        self.patch(d, "_tick", mock.Mock(side_effect=[RuntimeError("broken")]))
+        self.patch(daemon.signal, "signal", lambda *a: None)
+        with self.assertRaises(RuntimeError):
+            d.run()
+        self.assertFalse(os.path.exists(ready))
+
+    def quiet(self, d):
+        """One tick is one second, and nothing leaves the machine."""
+        self.beats, self.relay = [], True
+        self.patch(daemon, "relay_heartbeat",
+                   lambda roster: self.beats.append(roster) or self.relay)
+        for part in (d.live_activity, d.snapshot_pusher):
+            self.patch(part, "tick", lambda *a: None)
+        self.patch(d.thresholds, "evaluate", lambda *a: None)
+        self.clock = [daemon.time.time(), daemon.time.monotonic()]
+        self.patch(daemon.time, "time", lambda: self.clock[0])
+        self.patch(daemon.time, "monotonic", lambda: self.clock[1])
+
+    def tick(self, d, seconds, step=0):
+        self.clock[0] += step
+        for _ in range(seconds):
+            self.clock = [t + 1 for t in self.clock]
+            d._tick()
+
+    def test_a_removed_phone_does_not_come_back_after_a_power_cut(self):
+        d = self.start()
+        self.quiet(d)
+        self.add_phones(d, ("a", "ios", "production"), ("b", "ios", "production"))
+        self.tick(d, 31)
+        d.store.conn.execute("DELETE FROM push_tokens WHERE token = 'a'")
+        self.tick(d, 31)
+        d.store.conn.close()
+        self.reboot()
+        self.assertEqual(self.phones(self.start()), ["b"])
+
+    def test_heartbeat_sooner_after_a_failure_and_then_what_waited(self):
+        d = self.start()
+        self.quiet(d)
+        sent = []
+        self.patch(d.thresholds, "send_waiting", lambda: sent.append(1))
+        self.relay = False
+        # At 1, 31 and 91 s: twice as long each time.
+        self.tick(d, 92)
+        self.assertEqual((len(self.beats), sent), (3, []))
+        self.relay = True
+        self.tick(d, 121)
+        self.assertEqual((len(self.beats), len(sent)), (4, 1))
+
+    def test_an_alert_that_waits_brings_the_next_heartbeat_forward(self):
+        d = self.start()
+        self.quiet(d)
+        self.patch(d.thresholds, "send_waiting", lambda: None)
+        self.tick(d, 2)
+        d.thresholds._waiting.append({"event": "x"})
+        self.tick(d, 60)
+        self.assertGreaterEqual(len(self.beats), 2)
+
+    def test_clock_set_after_the_boot(self):
+        d = self.start()
+        self.quiet(d)
+        self.add_phones(d, ("a", "ios", "production"))
+        d.store.write_hot({"m": 1})
+        d.store.write_hot({"earlier": 1}, int(self.clock[0]) - 60)
+        written = int(self.clock[0])
+        moved = []
+        self.patch(d.thresholds, "clock_moved", lambda *a: moved.append(a[0]))
+        self.tick(d, 1, step=30 * 86400)
+        rows = {r["metric"]: r["ts"] for r in d.store.conn.execute(
+            "SELECT metric, ts FROM samples_hot")}
+        self.assertAlmostEqual(rows["m"], written + 30 * 86400, delta=1)
+        self.assertEqual(moved, [30 * 86400])
+        self.assertAlmostEqual(int(d.store.get_meta("boot_ts")),
+                               written + 30 * 86400, delta=2)
+        self.tick(d, 3700)
+        self.assertEqual(self.phones(d), ["a"], "not older than two weeks")
+        self.assertEqual(moved, [30 * 86400])
 
     def test_damaged_snapshot(self):
         with open(os.path.join(self.dir, "flash.db"), "wb") as f:
@@ -226,6 +412,8 @@ class Relay(unittest.TestCase):
         test = self
         self.connections, self.agents = set(), set()
         self.hang_up = False
+        self.enrolled, self.paths, self.refuse = True, [], None
+        self.reason, self.signatures = b"no", []
 
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -233,9 +421,19 @@ class Relay(unittest.TestCase):
             def do_POST(self):
                 test.connections.add(self.client_address)
                 test.agents.add(self.headers["User-Agent"])
-                self.rfile.read(int(self.headers["Content-Length"]))
-                body = b'{"ok": true}'
-                self.send_response(200)
+                sent = self.rfile.read(int(self.headers["Content-Length"]))
+                test.paths.append(self.path.rsplit("/", 1)[1])
+                body, status = b'{"ok": true}', 200
+                if test.paths[-1] == "enroll":
+                    test.enrolled = json.loads(sent) == {
+                        "router_id": "r", "router_secret": "s"}
+                elif not test.enrolled:
+                    body, status = b"router not enrolled\n", 401
+                elif test.refuse:
+                    body, status = test.reason, test.refuse
+                test.signatures.append((self.headers["X-Nonce"],
+                                        self.headers["X-Timestamp"]))
+                self.send_response(status)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -253,7 +451,7 @@ class Relay(unittest.TestCase):
         self.port = srv.server_port
         for name, value in (
                 ("_read_secret", lambda: "s"), ("router_id", lambda: "r"),
-                ("_ssl_context", lambda: None)):
+                ("_unknown_since", None), ("_enrolled_at", None)):
             p = mock.patch.object(relay_client, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -291,6 +489,64 @@ class Relay(unittest.TestCase):
         self.assertFalse(relay_client.heartbeat([]))
         self.assertIsNone(relay_client._conn)
 
+    def push(self):
+        return relay_client.push(["t"], "ios", "b", "e", {})[0]
+
+    def test_what_may_be_sent_again(self):
+        self.assertIs(self.push(), True)
+        for status, again in ((429, None), (503, None), (400, False),
+                              (401, False)):
+            self.refuse = status
+            self.assertIs(self.push(), again, status)
+        self.refuse = None
+        with mock.patch.object(relay_client.http.client.HTTPConnection,
+                               "getresponse", side_effect=TimeoutError):
+            self.assertIsNone(self.push(), "it may have arrived")
+        self.refuse, self.reason = 401, b"stale timestamp"
+        self.assertIsNone(self.push(), "the clock is not set yet")
+        self.reason = b"replay"
+        self.assertIs(self.push(), True, "the first copy did arrive")
+        relay_client._disconnect()
+        self.port = 1
+        self.assertIs(self.push(), None)
+
+    def test_a_second_try_is_the_same_request(self):
+        """So the relay can tell it from a new alert."""
+        ticket = {}
+        def push():
+            return relay_client.push(["t"], "ios", "b", "e", {}, ticket=ticket)[0]
+        with mock.patch.object(relay_client.http.client.HTTPConnection,
+                               "getresponse", side_effect=TimeoutError):
+            self.assertIsNone(push())
+        port, self.port = self.port, 1
+        self.assertIsNone(push())
+        self.port = port
+        nonce = ticket["X-Nonce"]
+        self.assertIs(push(), True)
+        self.assertEqual(self.signatures[-1][0], nonce)
+        self.assertEqual(ticket, {})
+        # The relay does not take one that is older than 5 min.
+        with mock.patch.object(relay_client.http.client.HTTPConnection,
+                               "getresponse", side_effect=TimeoutError):
+            self.assertIsNone(push())
+        nonce = ticket["X-Nonce"]
+        ticket["X-Timestamp"] = str(int(ticket["X-Timestamp"]) - 241)
+        self.assertIs(push(), True)
+        self.assertNotEqual(self.signatures[-1][0], nonce)
+
+    def test_enrolls_itself_when_there_is_a_phone(self):
+        self.enrolled = False
+        for _ in range(3):
+            self.assertTrue(relay_client.heartbeat([]))
+        self.assertEqual(self.paths, ["heartbeat"], "nobody to alert")
+        self.assertTrue(relay_client.heartbeat([{"token": "t"}]))
+        self.assertEqual(self.paths[1:], ["heartbeat", "enroll", "heartbeat"])
+        self.assertTrue(relay_client.heartbeat([]))
+        self.enrolled = False               # and once an hour at most
+        self.assertFalse(relay_client.heartbeat([{"token": "t"}]))
+        self.assertIs(self.push(), False)
+        self.assertEqual(self.paths.count("enroll"), 1)
+
 
 class WidgetPush(Temp):
     def test_goes_out_soon_after_the_traffic_takes_another_way(self):
@@ -304,7 +560,7 @@ class WidgetPush(Temp):
                    lambda *a: {("ios", "b", "production"): ["t"]})
         self.patch(snapshot_pusher, "relay_push",
                    lambda **kw: sent.append(clock[0]) or (True, []))
-        self.patch(snapshot_pusher.time, "time", lambda: clock[0])
+        self.patch(snapshot_pusher.time, "monotonic", lambda: clock[0])
 
         def run(seconds):
             for _ in range(seconds):
@@ -321,3 +577,47 @@ class WidgetPush(Temp):
         self.assertEqual(len(sent), 2, "too soon after the last one")
         run(90)
         self.assertEqual(len(sent), 3, "but not forgotten")
+
+
+class Stream(Temp):
+    def test_only_the_streams_of_the_same_client_are_replaced(self):
+        from glintd.rpc import cli
+        def cmd(args):
+            return ["python3", "-m", "glintd.rpc.cli", "stream_snapshots", args]
+        self.assertEqual(cli._stream_client(cmd('{"client":"ab"}')), "ab")
+        self.assertEqual(cli._stream_client(cmd("{}")), "")
+        self.assertEqual(cli._stream_client(cmd("x")), "")
+        self.assertIsNone(cli._stream_client(["python3", "-m", "glintd.rpc.cli",
+                                              "ping", "{}"]))
+        self.assertIsNone(cli._stream_client(["grep", "stream_snapshots"]))
+
+    def test_ends_by_itself(self):
+        from glintd.rpc import cli
+        clock, out = [0.0], []
+        self.store.write_hot({"m": 1})
+        self.patch(cli, "open_store", lambda: self.store)
+        self.patch(cli.time, "monotonic", lambda: clock[0])
+        self.patch(cli.time, "sleep",
+                   lambda s: clock.__setitem__(0, clock[0] + s))
+        self.patch(cli.sys, "stdout", types.SimpleNamespace(
+            write=out.append, flush=lambda: None))
+        cli._run_stream({"client": "a"})
+        self.assertEqual(clock[0], cli.STREAM_LIFETIME_S)
+        self.assertIn('"samples"', out[0])
+
+    def test_goes_on_for_an_app_that_does_not_open_the_next_one(self):
+        from glintd.rpc import cli
+        clock = [0.0]
+        class Enough(Exception):
+            pass
+        def sleep(s):
+            clock[0] += s
+            if clock[0] > cli.STREAM_LIFETIME_S * 3:
+                raise Enough
+        self.patch(cli, "open_store", lambda: self.store)
+        self.patch(cli.time, "monotonic", lambda: clock[0])
+        self.patch(cli.time, "sleep", sleep)
+        self.patch(cli.sys, "stdout", types.SimpleNamespace(
+            write=lambda s: None, flush=lambda: None))
+        with self.assertRaises(Enough):
+            cli._run_stream({})

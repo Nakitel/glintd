@@ -1,4 +1,4 @@
-"""APNs device-token registry. The threshold engine reads here
+"""Registry of the phones' push tokens, APNs and FCM. The threshold engine reads here
 when firing pushes through the relay.
 
 `register_device_token` is idempotent - same (token, bundle_id)
@@ -20,6 +20,11 @@ def register_handle(args: dict[str, Any]) -> dict[str, Any]:
                  ("bundle_id", bundle_id)):
         if not isinstance(v, str) or not v:
             return {"error": f"{k} is required"}
+    # Android apps up to 1.0.0 name the service instead of the platform.
+    # The relay sends only "android" to FCM: their tokens went to Apple,
+    # were refused, and deleted here.
+    if platform == "fcm":
+        platform = "android"
     # Optional `disabled_events`: list of event ids the client wants
     # silenced. Stored as CSV. Re-registers preserve the previous
     # value when this arg is absent so iOS doesn't have to send

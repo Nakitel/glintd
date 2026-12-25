@@ -28,11 +28,19 @@ For every install or self-update tick:
    - if this fails, abort. Either `release.pub` was tampered
      with in transit, or someone is trying to push an
      unauthorised release key.
-3. `usign -V -m glintd.tar.gz -p release.pub -x glintd.tar.gz.sig`
+3. If `release.pub` is one of the `REVOKED_KEYS` of `install.sh`,
+   abort: the root key signed it once, but it is not to be trusted
+   any more.
+4. `usign -V -m glintd.tar.gz -p release.pub -x glintd.tar.gz.sig`
    - if this fails, abort. The tarball does not match what the
      release key signed.
+5. The version inside the tarball must be the one in `version.txt`,
+   and not older than the installed one. An old release is signed as
+   well as the newest, and may have a fault that was fixed since. The
+   self-update runs the `install.sh` from inside the tarball for the
+   same reason: nothing tells how old one is that is served beside it.
 
-Only after both checks pass does any code from the tarball run.
+Only after all of them pass does any code from the tarball run.
 
 ## Rotating the release key (after compromise)
 
@@ -62,23 +70,33 @@ signify -S -s root.sec \
 signify -V -p root.pub -m release.pub -x release.pub.sig
 # expect: "Signature Verified"
 
-# 4. Bump glintd/version.py (otherwise self-update sees the same
-#    version number and skips the fetch).
+# 4. Add the OLD public key to REVOKED_KEYS in glintd/install.sh:
+#    the second line of release.pub.OLD-<date>. Self-updates and
+#    installs refuse it from then on.
+sed -n 2p release.pub.OLD-$(date +%Y%m%d)
 
-# 5. Deploy. The deploy script picks up the new release.pub +
+# 5. Bump glintd/version.py (otherwise self-update sees the same
+#    version number and skips the fetch). Commit.
+
+# 6. Deploy. The deploy script picks up the new release.pub +
 #    release.pub.sig and signs the tarball with the new
 #    release.sec.
 scripts/deploy-glintd.sh
 ```
 
 Routers will pick up the rotated key on the next 04:17 cron tick
-(or sooner via the app's update flow). Old release.sec is no
-longer accepted - `release.pub.sig` only points at the current
-key.
+(or sooner via the app's update flow).
 
-There's no explicit revocation list because the chain itself is
-the revocation: once the server publishes a new `release.pub.sig`,
-anything signed by the old `release.sec` fails step 2 above.
+Publishing the new key alone does not end the old one: the root
+signature over the old `release.pub` stays valid for ever, and
+somebody who has the old `release.sec` also has both of those files.
+What they still need is a way to answer for `glint.nakitel.com`. A
+router is safe from that once it has an installer that names the old
+key in `REVOKED_KEYS`, that is, after its next update; so do step 4 in
+the same release as the new key. Ship the apps with it too: they
+carry `install.sh` for routers without internet, and check a downloaded
+one against a list of their own, next to the root key in their sources.
+Versions before 1.1.6 do not know `REVOKED_KEYS`.
 
 ## Rotating the root key (disaster scenario)
 
