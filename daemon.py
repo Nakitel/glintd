@@ -2,9 +2,10 @@
 """glintd entrypoint. procd-supervised long-running process.
 
 Lifecycle:
-    1. Detect capabilities once at startup.
+    1. Detect capabilities at startup, and look a few more times for
+       what was missing (DETECT_AGAIN).
     2. Build the active collector set: each module's `requires(caps)`
-       is consulted, modules that say "no" are dropped silently.
+       is consulted, modules that say "no" are left out.
     3. Schedule each collector at its declared INTERVAL_SEC.
     4. Run the rollup task every 60 s.
 
@@ -21,6 +22,7 @@ import sqlite3
 import stat
 import sys
 import time
+from dataclasses import fields, replace
 from pathlib import Path
 
 # Make `from glintd.x` imports work whether we're running from
@@ -63,6 +65,9 @@ HEARTBEAT_EVERY = 120
 # has been offline for longer the relay waits for us. Twice as long each
 # time, up to the above: every try holds the collectors up.
 HEARTBEAT_RETRY = 30
+# Seconds after the start. At boot, and right after an install (which
+# reloads rpcd), what other services publish may not be on ubus yet.
+DETECT_AGAIN = (30, 120, 600)
 # A clock that jumps by more than this was wrong. Most of these routers
 # have no battery for it and start with the time of the last shutdown.
 CLOCK_STEP_S = 10
@@ -87,6 +92,7 @@ class Daemon:
         self.next_due: dict[str, float] = {
             m.NAME: 0.0 for m in self.collectors
         }
+        self._detect_at = [self._started + s for s in DETECT_AGAIN]
         # {collector: whether its last round had any samples}
         self.had_samples: dict[str, bool] = {}
         self.next_roll = 0.0
@@ -138,6 +144,22 @@ class Daemon:
                 print(f"[glintd] error inspecting {mod.NAME}: {e}",
                       flush=True)
         return out
+
+    def _detect_again(self) -> None:
+        """Only adds: what was found once stays, also when it does not
+        answer at this moment."""
+        now = detect()
+        caps = replace(self.caps, **{
+            f.name: getattr(now, f.name) for f in fields(now)
+            if not getattr(self.caps, f.name)})
+        if caps == self.caps:
+            return
+        print("[glintd] found more than at the start", flush=True)
+        self.caps = caps
+        self.store.set_meta("capabilities", caps.to_json())
+        self.collectors = self._active_collectors()
+        for mod in self.collectors:
+            self.next_due.setdefault(mod.NAME, 0.0)
 
     def _wal_inode(self) -> int | None:
         """Inode of the current `glintd.db-wal`, or None when
@@ -278,6 +300,12 @@ class Daemon:
         now_mono = time.monotonic()
         self._check_wal_inode_drift()
         self._guard_wal()
+        if self._detect_at and now_mono >= self._detect_at[0]:
+            del self._detect_at[0]
+            try:
+                self._detect_again()
+            except Exception as e:
+                print(f"[glintd] detecting again failed: {e}", flush=True)
         for mod in self.collectors:
             if now_mono < self.next_due[mod.NAME]:
                 continue

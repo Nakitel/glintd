@@ -12,9 +12,10 @@ Glint works without it. Installing `glintd` adds:
 
 ## Supported hardware
 
-`glintd` is device-agnostic. It probes capabilities at startup
-(see `capabilities.py`) and only collects metrics whose backing
-data sources exist. Verified on GL-E5800 Mudi 7, GL-XE3000 Puli AX,
+`glintd` is device-agnostic. It probes capabilities at startup, and
+again in the first 10 minutes for what was missing (see
+`capabilities.py`), and only collects metrics whose backing data
+sources exist. Verified on GL-E5800 Mudi 7, GL-XE3000 Puli AX,
 GL-BE3600 Slate 7, GL-BE9300 / BE6500 Flint 3 / 3e, GL-MT6000 Flint 2,
 GL-AXT1800 Slate AX (OpenWrt 23.05). Adding a model = one row in
 `capabilities.py`.

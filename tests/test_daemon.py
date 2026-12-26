@@ -17,6 +17,7 @@ from unittest import mock
 
 from glintd import daemon
 from glintd.apns import relay_client, snapshot_pusher
+from glintd.capabilities import Capabilities
 from glintd.collectors import internet, pings, throughput
 from glintd.rpc import context, server
 from glintd.storage import store as store_mod
@@ -117,13 +118,12 @@ class History(Temp):
 
 
 class Start(Temp):
-    def start(self):
+    def start(self, detect=lambda: Capabilities(model="x"), collectors=()):
         self.patch(daemon, "DEFAULT_DB", os.path.join(self.dir, "live.db"))
         self.patch(daemon, "OLD_DB", os.path.join(self.dir, "old.db"))
         self.patch(daemon, "SNAPSHOT_PATH", os.path.join(self.dir, "flash.db"))
-        self.patch(daemon, "detect", lambda: types.SimpleNamespace(
-            to_json=lambda: "{}", model="x", firmware_version="x"))
-        self.patch(daemon.Daemon, "_active_collectors", lambda self: [])
+        self.patch(daemon, "detect", detect)
+        self.patch(daemon, "discover", lambda: list(collectors))
         d = daemon.Daemon()
         self.addCleanup(lambda: d.store.conn.close())
         return d
@@ -255,6 +255,44 @@ class Start(Temp):
         for _ in range(seconds):
             self.clock = [t + 1 for t in self.clock]
             d._tick()
+
+    def test_what_is_not_there_at_the_start_is_found_later(self):
+        # An install reloads rpcd in the same second: what rpcd publishes
+        # is not on ubus then.
+        found = Capabilities(model="x", has_wireguard=True)
+        looked = []
+        def collector(name, field):
+            return types.SimpleNamespace(
+                NAME=name, INTERVAL_SEC=15,
+                requires=lambda caps: getattr(caps, field),
+                collect=lambda caps: {name: 1})
+        d = self.start(lambda: looked.append(1) or found,
+                       [collector("battery", "has_mcu"),
+                        collector("tunnels", "has_wireguard")])
+        self.quiet(d)
+        self.tick(d, 5)
+        self.assertEqual(d.store.list_metrics(), ["tunnels"])
+        # Now the other one does not answer: it is kept all the same.
+        found = Capabilities(model="x", has_mcu=True)
+        self.tick(d, 30)
+        self.assertEqual(d.store.list_metrics(), ["battery", "tunnels"])
+        caps = json.loads(d.store.get_meta("capabilities"))
+        self.assertTrue(caps["has_mcu"] and caps["has_wireguard"])
+        self.tick(d, 40)
+        rows = d.store.conn.execute(
+            "SELECT metric, COUNT(*) AS n FROM samples_hot GROUP BY metric")
+        self.assertEqual({r["metric"]: r["n"] for r in rows},
+                         {"battery": 4, "tunnels": 5})
+        self.tick(d, 3600)
+        self.assertEqual(len(looked), 4, "not for ever")
+
+    def test_a_failed_second_look_changes_nothing(self):
+        answers = [Capabilities(model="x")]
+        d = self.start(lambda: answers.pop())
+        self.quiet(d)
+        self.tick(d, 700)
+        self.assertEqual(d.caps, Capabilities(model="x"))
+        self.assertGreater(len(self.beats), 3)
 
     def test_a_removed_phone_does_not_come_back_after_a_power_cut(self):
         d = self.start()

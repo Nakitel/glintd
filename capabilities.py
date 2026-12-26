@@ -1,7 +1,8 @@
 """Runtime capability detection.
 
-Probes the router once at daemon startup and produces a stable
-description of *which metrics this hardware can actually report*.
+Probes the router at daemon startup, and a few more times in the first
+minutes for what was missing, and produces a stable description of
+*which metrics this hardware can actually report*.
 The collectors then ask whether their backing source exists and
 silently drop themselves if not - same shape as the app's
 `CapabilityProbe`, but server-side and reused for storage schema
